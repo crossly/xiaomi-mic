@@ -103,11 +103,17 @@ jobs:
               xattr -cr /Applications/XiaomiMic.app
               ```
 
-              ### 虚拟音频驱动说明 / Virtual Audio Driver Notice
+              ### 虚拟音频驱动获取 / Virtual Audio Driver Setup
 
-              本应用及发布包不包含也不分发 `BlackHole` 或 `MiRemoteV2ch.driver` 虚拟声卡驱动；如需将遥控器语音路由为系统麦克风输入，请自行安装本机 CoreAudio 虚拟回环设备（如 [BlackHole 2ch](https://existential.audio/blackhole/)）并在应用内选择对应输出设备。
+              本应用及发布包不包含也不分发 `BlackHole` 或 `MiRemoteV2ch.driver` 虚拟声卡驱动；如需将遥控器语音路由为系统麦克风输入，请先自行安装以下任一 CoreAudio 虚拟回环驱动，再在 XiaomiMic 中选择对应输出设备：
 
-              This release does not bundle or redistribute `BlackHole` or `MiRemoteV2ch.driver`. To route remote voice audio into a virtual microphone input, install a CoreAudio loopback driver (such as [BlackHole 2ch](https://existential.audio/blackhole/)) on your Mac and select it in XiaomiMic.
+              - **BlackHole 2ch（推荐）**：终端运行 `brew install blackhole-2ch`，或前往 [BlackHole 官网下载](https://existential.audio/blackhole/)（[GitHub 源码](https://github.com/ExistentialAudio/BlackHole)）
+              - **MiRemoteV 2ch（适配豆包等仅识别 USB 麦克风的输入法）**：前往上游项目 [HD838A/remote-mic-app Releases](https://github.com/HD838A/remote-mic-app/releases) 下载安装包获取
+
+              This release does not bundle or redistribute `BlackHole` or `MiRemoteV2ch.driver`. To route remote voice audio into a virtual microphone input, install either CoreAudio loopback driver separately and select it in XiaomiMic:
+
+              - **BlackHole 2ch (Recommended)**: run `brew install blackhole-2ch`, or download from [existential.audio/blackhole](https://existential.audio/blackhole/) ([GitHub](https://github.com/ExistentialAudio/BlackHole))
+              - **MiRemoteV 2ch (USB-transport variant for apps like Doubao)**: download from [HD838A/remote-mic-app Releases](https://github.com/HD838A/remote-mic-app/releases)
 
               ### 开源协议 / License
 

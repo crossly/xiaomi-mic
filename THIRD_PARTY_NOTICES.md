@@ -70,10 +70,10 @@ All permissive dependencies above are compatible with `GPL-3.0-only`.
 
 XiaomiMic does **not** bundle, embed, or redistribute any virtual audio kernel/HAL driver binaries or source code. At runtime, it detects and routes decoded audio to user-installed macOS CoreAudio loopback devices, such as:
 
-- **BlackHole (`BlackHole 2ch`)** — https://github.com/ExistentialAudio/BlackHole (Copyright © Existential Audio Inc., `GPL-3.0`)
-- **`MiRemoteV 2ch`** (derived from BlackHole `v0.7.1`, `GPL-3.0`)
+- **BlackHole (`BlackHole 2ch`)** — Official Download: https://existential.audio/blackhole/ · Source: https://github.com/ExistentialAudio/BlackHole (Copyright © Existential Audio Inc., `GPL-3.0`; Homebrew: `brew install blackhole-2ch`)
+- **`MiRemoteV 2ch`** (derived from BlackHole `v0.7.1`, `GPL-3.0`) — Available via upstream `HD838A/remote-mic-app` Releases: https://github.com/HD838A/remote-mic-app/releases
 
-Users are responsible for installing any third-party virtual audio driver separately (for example via Homebrew `brew install blackhole-2ch`).
+Users are responsible for installing any third-party virtual audio driver separately from the links above (for example via Homebrew `brew install blackhole-2ch`).
 
 ---
 
