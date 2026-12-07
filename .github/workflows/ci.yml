@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+env:
+  GOTOOLCHAIN: auto
+  CGO_ENABLED: "1"
+
+jobs:
+  build-and-test:
+    name: Build, Test & Bundle (macOS)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests with race detector
+        run: go test -count=1 -race ./...
+
+      - name: Build and sign macOS .app bundle
+        run: make bundle
+
+      - name: Validate Info.plist and code signature
+        run: |
+          plutil -lint dist/XiaomiMic.app/Contents/Info.plist
+          codesign --verify --deep --strict dist/XiaomiMic.app

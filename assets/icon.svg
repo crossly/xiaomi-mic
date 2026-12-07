@@ -1,4 +1,68 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#0d9488"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">XM</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Signature Xiaomi warm orange gradient -->
+    <linearGradient id="bg-grad" x1="140" y1="100" x2="884" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF7A18"/>
+      <stop offset="52%" stop-color="#FA621A"/>
+      <stop offset="100%" stop-color="#F24E1E"/>
+    </linearGradient>
+
+    <!-- Soft top studio illumination -->
+    <radialGradient id="top-glow" cx="512" cy="180" r="560" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFAE52" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#FF7A18" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#F24E1E" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle lower inner depth -->
+    <linearGradient id="bottom-depth" x1="512" y1="620" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B82C08" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#9E2204" stop-opacity="0.20"/>
+    </linearGradient>
+
+    <!-- Crisp top specular highlight rim -->
+    <linearGradient id="rim-highlight" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="18%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="65%" stop-color="#FFFFFF" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Subtle ambient drop shadow within 10% HIG margin -->
+    <filter id="icon-shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#4A1403" flood-opacity="0.22"/>
+    </filter>
+
+    <clipPath id="squircle-clip">
+      <rect x="100" y="100" width="824" height="824" rx="185" ry="185"/>
+    </clipPath>
+  </defs>
+
+  <!-- macOS Big Sur / Sequoia squircle (~10% transparent margin, ~22.5% corner radius) -->
+  <g filter="url(#icon-shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" ry="185" fill="url(#bg-grad)"/>
+  </g>
+
+  <g clip-path="url(#squircle-clip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#top-glow)"/>
+    <rect x="100" y="100" width="824" height="824" fill="url(#bottom-depth)"/>
+    <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" ry="183.5" fill="none" stroke="url(#rim-highlight)" stroke-width="3"/>
+  </g>
+
+  <!-- Minimalist white microphone silhouette -->
+  <g fill="none" stroke="#FFFFFF" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Capsule -->
+    <rect x="416" y="286" width="140" height="254" rx="70" ry="70" fill="#FFFFFF" stroke="none"/>
+
+    <!-- Smooth U-shaped cradle -->
+    <path d="M 368 442 L 368 470 A 118 118 0 0 0 604 470 L 604 442" stroke-width="44"/>
+
+    <!-- Stem & balanced base -->
+    <line x1="486" y1="588" x2="486" y2="704" stroke-width="44"/>
+    <line x1="396" y1="704" x2="576" y2="704" stroke-width="44"/>
+
+    <!-- Two concentric wireless voice arcs at upper-right -->
+    <path d="M 600.8 280.5 A 84 84 0 0 1 647.8 361.9" stroke-width="38" stroke-opacity="0.96"/>
+    <path d="M 628.9 223.0 A 148 148 0 0 1 711.6 366.3" stroke-width="38" stroke-opacity="0.86"/>
+  </g>
 </svg>

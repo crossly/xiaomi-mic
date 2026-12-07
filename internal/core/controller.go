@@ -1,0 +1,1693 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"xiaomi-mic/internal/atvv"
+	"xiaomi-mic/internal/audio"
+	"xiaomi-mic/internal/ble"
+	"xiaomi-mic/internal/config"
+	"xiaomi-mic/internal/hid"
+	"xiaomi-mic/internal/i18n"
+	"xiaomi-mic/internal/input"
+	"xiaomi-mic/internal/keymap"
+	"xiaomi-mic/internal/permissions"
+	"xiaomi-mic/internal/startup"
+)
+
+const (
+	voiceDrainTimeout   = 750 * time.Millisecond
+	levelEmitMinSpacing = 40 * time.Millisecond // ~25 Hz level updates
+	closeWaitTimeout    = 500 * time.Millisecond
+)
+
+// Snapshot is an immutable point-in-time view of all subsystem states.
+type Snapshot struct {
+	Config                 config.Config
+	ResolvedLang           i18n.Lang
+	Remote                 ble.DeviceState
+	AudioDevices           []audio.DeviceInfo
+	SelectedAudioUID       string
+	HasVirtualAudioChannel bool
+	VirtualChannelKind     audio.VirtualChannelKind
+	PreferredVirtualName   string
+	AudioLevel             audio.LevelSnapshot
+	TestTonePlaying        bool
+	HIDStatus              hid.Status
+	Permissions            permissions.Snapshot
+	GuidingPermission      *permissions.Kind
+	StartupState           startup.State
+	StartupError           string
+	Notice                 string
+}
+
+// Clone returns a deep copy of Snapshot safe for concurrent readers.
+func (s Snapshot) Clone() Snapshot {
+	out := s
+	out.Config = cloneConfig(s.Config)
+	out.Remote = s.Remote.Clone()
+	if len(s.AudioDevices) > 0 {
+		out.AudioDevices = make([]audio.DeviceInfo, len(s.AudioDevices))
+		copy(out.AudioDevices, s.AudioDevices)
+	}
+	if s.GuidingPermission != nil {
+		k := *s.GuidingPermission
+		out.GuidingPermission = &k
+	}
+	return out
+}
+
+// BLEManager abstracts *ble.Manager for unit testing.
+type BLEManager interface {
+	UpdateCallbacks(cb ble.Callbacks)
+	State() ble.DeviceState
+	Start() error
+	Stop()
+	Close() error
+	StartScan() error
+	StopScan() error
+	Connect(peripheralID string) error
+	ReconnectNow() error
+	Disconnect() error
+	ForgetDevice() error
+	RefreshBattery() error
+	SetAutoReconnect(enabled bool)
+	SetSavedPeripheral(id, name string, model atvv.RemoteModel)
+}
+
+// AudioBridge abstracts *audio.Bridge for unit testing.
+type AudioBridge interface {
+	ListDevices() ([]audio.DeviceInfo, error)
+	SelectDevice(uid string) error
+	SelectedDevice() *audio.DeviceInfo
+	SetVolumePercent(percent int)
+	VolumePercent() int
+	SetLocalMonitor(enabled bool) error
+	OnLevelChange(fn func(audio.LevelSnapshot))
+	BeginVoiceSession(gen uint64)
+	EnqueueVoicePCM(gen uint64, samples []int16)
+	EndVoiceSessionDrain(gen uint64, maxWait time.Duration)
+	ForceStopVoiceSession(gen uint64)
+	PlayTestTone() error
+	StopTestTone()
+	IsTestTonePlaying() bool
+	Close() error
+}
+
+// HIDMonitor abstracts *hid.Monitor for unit testing.
+type HIDMonitor interface {
+	SetCallbacks(onReport func(usages []uint16), onStatus func(hid.Status))
+	Start() error
+	Stop()
+	Close() error
+	Status() hid.Status
+	ApplyVoiceKeyMapping(mode config.VoiceKeyMode, fnTapMode bool, suppressPower bool) error
+	RestoreVoiceKeyMapping() error
+}
+
+// InputInjector abstracts synthetic input dispatch for unit testing.
+type InputInjector interface {
+	Execute(binding config.ButtonBinding) error
+	SendModifierState(keyCode uint16, flag uint64, down bool) error
+	SendModifierTap(keyCode uint16, flag uint64) error
+}
+
+// PermissionsClient abstracts macOS TCC permission probing/requesting for unit testing.
+type PermissionsClient interface {
+	Probe() permissions.Snapshot
+	Request(kind permissions.Kind) bool
+	OpenSettings(kind permissions.Kind) error
+}
+
+// StartupClient abstracts macOS Login Item registration for unit testing.
+type StartupClient interface {
+	Status() startup.State
+	SetEnabled(enabled bool) (startup.State, error)
+	OpenLoginItemsSettings() error
+}
+
+// Deps supplies optional subsystem dependencies (primarily for testing).
+type Deps struct {
+	BLE              BLEManager
+	Audio            AudioBridge
+	HID              HIDMonitor
+	Input            InputInjector
+	Permissions      PermissionsClient
+	Startup          StartupClient
+	GestureClock     keymap.Clock
+	Logger           *log.Logger
+	OnDockIconChange      func(show bool)
+	GuidePermission       func(ctx context.Context, kind permissions.Kind, appName string) (permissions.Status, error)
+	RevealApp             func() error
+	OpenBluetoothSettings func() error
+}
+
+type realHIDMonitor struct {
+	m *hid.Monitor
+}
+
+func (r *realHIDMonitor) SetCallbacks(onReport func(usages []uint16), onStatus func(hid.Status)) {
+	r.m.OnReport = onReport
+	r.m.OnStatusChange = onStatus
+}
+
+func (r *realHIDMonitor) Start() error              { return r.m.Start() }
+func (r *realHIDMonitor) Stop()                     { r.m.Stop() }
+func (r *realHIDMonitor) Close() error              { return r.m.Close() }
+func (r *realHIDMonitor) Status() hid.Status        { return r.m.Status() }
+func (r *realHIDMonitor) RestoreVoiceKeyMapping() error { return r.m.RestoreVoiceKeyMapping() }
+func (r *realHIDMonitor) ApplyVoiceKeyMapping(mode config.VoiceKeyMode, fnTapMode bool, suppressPower bool) error {
+	return r.m.ApplyVoiceKeyMapping(mode, fnTapMode, suppressPower)
+}
+
+type realInputInjector struct {
+	inj *input.Injector
+}
+
+func (r *realInputInjector) Execute(binding config.ButtonBinding) error {
+	return r.inj.Execute(binding)
+}
+
+func (r *realInputInjector) SendModifierState(keyCode uint16, flag uint64, down bool) error {
+	return input.SendModifierState(keyCode, flag, down)
+}
+
+func (r *realInputInjector) SendModifierTap(keyCode uint16, flag uint64) error {
+	return input.SendModifierTap(keyCode, flag)
+}
+
+type realPermissionsClient struct{}
+
+func (realPermissionsClient) Probe() permissions.Snapshot        { return permissions.Probe() }
+func (realPermissionsClient) Request(kind permissions.Kind) bool { return permissions.Request(kind) }
+func (realPermissionsClient) OpenSettings(kind permissions.Kind) error {
+	return permissions.OpenSettings(kind)
+}
+
+type realStartupClient struct{}
+
+func (realStartupClient) Status() startup.State { return startup.Status() }
+func (realStartupClient) SetEnabled(enabled bool) (startup.State, error) {
+	return startup.SetEnabled(enabled)
+}
+func (realStartupClient) OpenLoginItemsSettings() error { return startup.OpenLoginItemsSettings() }
+
+// Controller coordinates BLE, Audio, HID, Keymap, Input, Permissions, Startup, and Config.
+type Controller struct {
+	cfgPath string
+	logger  *log.Logger
+
+	ble     BLEManager
+	audio   AudioBridge
+	hid     HIDMonitor
+	input   InputInjector
+	perms   PermissionsClient
+	startup StartupClient
+	gesture *keymap.GestureEngine
+
+	onDockIconChange      func(show bool)
+	guidePermission       func(ctx context.Context, kind permissions.Kind, appName string) (permissions.Status, error)
+	revealApp             func() error
+	openBluetoothSettings func() error
+
+	mu                     sync.Mutex
+	started                bool
+	closed                 bool
+	cfg                    config.Config
+	cfgSnap                config.Config
+	remote                 ble.DeviceState
+	audioDevices           []audio.DeviceInfo
+	selectedAudioUID       string
+	hasVirtualAudioChannel bool
+	virtualChannelKind     audio.VirtualChannelKind
+	preferredVirtualName   string
+	audioLevel             audio.LevelSnapshot
+	testTonePlaying        bool
+	hidStatus              hid.Status
+	permSnap               permissions.Snapshot
+	guidingPerm            *permissions.Kind
+	guideCancel            context.CancelFunc
+	guideGen               uint64
+	startupState           startup.State
+	startupError           string
+	notice                 string
+
+	voiceGen uint64
+	modHeld  bool
+	modCode  uint16
+	modFlag  uint64
+
+	lastLevelEmit time.Time
+
+	subMu         sync.Mutex
+	nextSubID     uint64
+	subs          map[uint64]func(Snapshot)
+	subsSnap      atomic.Pointer[[]func(Snapshot)]
+	levelSubs     map[uint64]func(audio.LevelSnapshot)
+	levelSubsSnap atomic.Pointer[[]func(audio.LevelSnapshot)]
+
+	actionCh  chan config.ButtonBinding
+	permReqCh chan struct{}
+	hidMapCh  chan struct{}
+	stopCh    chan struct{}
+	wg        sync.WaitGroup
+}
+
+// NewController creates a Controller backed by real macOS subsystems.
+// If cfgPath is empty, config.DefaultPath() is used.
+func NewController(cfgPath string) *Controller {
+	return NewControllerWithDeps(cfgPath, Deps{})
+}
+
+// NewControllerWithDeps creates a Controller with injected dependencies for testing.
+func NewControllerWithDeps(cfgPath string, deps Deps) *Controller {
+	if cfgPath == "" {
+		if p, err := config.DefaultPath(); err == nil {
+			cfgPath = p
+		}
+	}
+	logger := deps.Logger
+	if logger == nil {
+		logger = log.New(os.Stderr, "[xiaomi-mic] ", log.LstdFlags)
+	}
+
+	cfg := config.DefaultConfig()
+	if cfgPath != "" {
+		if loaded, err := config.LoadFrom(cfgPath); err == nil {
+			cfg = loaded
+		}
+	}
+
+	bleMgr := deps.BLE
+	if bleMgr == nil {
+		var savedID, savedName string
+		var savedModel atvv.RemoteModel
+		if cfg.SavedRemote != nil {
+			savedID = cfg.SavedRemote.PeripheralID
+			savedName = cfg.SavedRemote.Name
+			savedModel = atvv.RemoteModel(cfg.SavedRemote.Model)
+		}
+		bleMgr = ble.NewManager(ble.Options{
+			Transport:         ble.NewDarwinTransport(),
+			SavedPeripheralID: savedID,
+			SavedName:         savedName,
+			SavedModel:        savedModel,
+			AutoReconnect:     cfg.AutoReconnect,
+			Logger:            logger,
+		}, ble.Callbacks{})
+	}
+
+	audioBr := deps.Audio
+	if audioBr == nil {
+		audioBr = audio.NewBridge()
+	}
+
+	hidMon := deps.HID
+	if hidMon == nil {
+		hidMon = &realHIDMonitor{m: hid.NewMonitor()}
+	}
+
+	inj := deps.Input
+	if inj == nil {
+		inj = &realInputInjector{inj: input.NewInjector()}
+	}
+
+	perms := deps.Permissions
+	if perms == nil {
+		perms = realPermissionsClient{}
+	}
+
+	st := deps.Startup
+	if st == nil {
+		st = realStartupClient{}
+	}
+
+	guideFn := deps.GuidePermission
+	if guideFn == nil {
+		guideFn = permissions.Guide
+	}
+
+	revealFn := deps.RevealApp
+	if revealFn == nil {
+		revealFn = permissions.RevealAppInFinder
+	}
+
+	openBTSettingsFn := deps.OpenBluetoothSettings
+	if openBTSettingsFn == nil {
+		openBTSettingsFn = permissions.OpenBluetoothSettings
+	}
+
+	c := &Controller{
+		cfgPath:               cfgPath,
+		logger:                logger,
+		ble:                   bleMgr,
+		audio:                 audioBr,
+		hid:                   hidMon,
+		input:                 inj,
+		perms:                 perms,
+		startup:               st,
+		onDockIconChange:      deps.OnDockIconChange,
+		guidePermission:       guideFn,
+		revealApp:             revealFn,
+		openBluetoothSettings: openBTSettingsFn,
+		cfg:              cfg,
+		cfgSnap:          cloneConfig(cfg),
+		remote:           bleMgr.State().Clone(),
+		hidStatus:        hidMon.Status(),
+		startupState:     startup.StateNotRegistered,
+		subs:             make(map[uint64]func(Snapshot)),
+		levelSubs:        make(map[uint64]func(audio.LevelSnapshot)),
+		actionCh:         make(chan config.ButtonBinding, 32),
+		permReqCh:        make(chan struct{}, 1),
+		hidMapCh:         make(chan struct{}, 1),
+		stopCh:           make(chan struct{}),
+	}
+
+	c.gesture = keymap.NewGestureEngine(
+		keymap.GestureConfig{Clock: deps.GestureClock},
+		cfg.ButtonBindings,
+		c.handleGestureEvent,
+	)
+
+	c.wireCallbacks()
+	return c
+}
+
+// SetOnDockIconChange registers a callback invoked when ShowDockIcon changes.
+func (c *Controller) SetOnDockIconChange(fn func(show bool)) {
+	c.mu.Lock()
+	c.onDockIconChange = fn
+	c.mu.Unlock()
+}
+
+func (c *Controller) wireCallbacks() {
+	c.audio.OnLevelChange(c.handleAudioLevel)
+	c.ble.UpdateCallbacks(ble.Callbacks{
+		OnStateChange: c.handleBLEStateChange,
+		OnVoiceStart:  c.handleVoiceStart,
+		OnVoicePCM:    c.handleVoicePCM,
+		OnVoiceStop:   c.handleVoiceStop,
+	})
+	c.hid.SetCallbacks(c.handleHIDReport, c.handleHIDStatusChange)
+}
+
+// Start loads configuration, probes permissions/startup/audio, and starts BLE & HID subsystems.
+func (c *Controller) Start() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return errors.New("core: controller is closed")
+	}
+	if c.started {
+		c.mu.Unlock()
+		return nil
+	}
+	c.started = true
+	cfgPath := c.cfgPath
+	c.mu.Unlock()
+
+	cfg := config.DefaultConfig()
+	if cfgPath != "" {
+		loaded, err := config.LoadFrom(cfgPath)
+		if err != nil {
+			c.logger.Printf("config load warning: %v", err)
+		}
+		cfg = loaded
+	}
+
+	permSnap := c.perms.Probe()
+	stState := c.startup.Status()
+	if stState != startup.StateUnsupported && stState != startup.StateNotFound && !stState.NeedsApproval() {
+		cfg.LaunchAtLogin = stState.IsEnabled()
+	}
+
+	devices, devErr := c.audio.ListDevices()
+	if devErr != nil {
+		c.logger.Printf("audio device list warning: %v", devErr)
+	}
+	selectedUID := pickAudioDeviceUID(cfg.SelectedAudioDeviceUID, devices)
+	if selectedUID != "" {
+		if err := c.audio.SelectDevice(selectedUID); err != nil {
+			c.logger.Printf("audio device select warning: %v", err)
+			selectedUID = ""
+			if cur := c.audio.SelectedDevice(); cur != nil {
+				selectedUID = cur.UID
+			}
+		} else {
+			cfg.SelectedAudioDeviceUID = selectedUID
+		}
+	}
+	c.audio.SetVolumePercent(cfg.OutputVolumePercent)
+	if err := c.audio.SetLocalMonitor(cfg.LocalMonitorEnabled); err != nil {
+		c.logger.Printf("audio local monitor warning: %v", err)
+	}
+
+	c.mu.Lock()
+	c.cfg = cfg
+	c.cfgSnap = cloneConfig(cfg)
+	c.permSnap = permSnap
+	c.startupState = stState
+	c.setAudioDevicesLocked(devices)
+	c.selectedAudioUID = selectedUID
+	c.gesture.SetBindings(cfg.ButtonBindings)
+	dockHook := c.onDockIconChange
+	showDock := cfg.ShowDockIcon
+	resolvedLang := i18n.Resolve(cfg.Language)
+	c.mu.Unlock()
+
+	permissions.SyncMygoLocale(resolvedLang)
+	if dockHook != nil {
+		dockHook(showDock)
+	}
+
+	if cfg.SavedRemote != nil {
+		c.ble.SetSavedPeripheral(
+			cfg.SavedRemote.PeripheralID,
+			cfg.SavedRemote.Name,
+			atvv.RemoteModel(cfg.SavedRemote.Model),
+		)
+	} else {
+		c.ble.SetSavedPeripheral("", "", atvv.ModelUnknown)
+	}
+	c.ble.SetAutoReconnect(cfg.AutoReconnect)
+
+	c.wg.Add(3)
+	go c.actionWorker()
+	go c.permWorker()
+	go c.hidMapWorker()
+
+	if err := c.hid.Start(); err != nil {
+		c.logger.Printf("hid monitor start warning: %v", err)
+	}
+	c.requestHIDMapApply()
+
+	if cfg.AutoReconnect || cfg.SavedRemote != nil {
+		if err := c.ble.Start(); err != nil {
+			c.logger.Printf("ble manager start warning: %v", err)
+			c.setNotice(err.Error())
+		}
+	} else {
+		// Initialize transport/power state without aggressive auto-connect if user disabled AutoReconnect.
+		if err := c.ble.Start(); err != nil {
+			c.logger.Printf("ble manager start warning: %v", err)
+			c.setNotice(err.Error())
+		} else if !cfg.AutoReconnect && cfg.SavedRemote == nil {
+			_ = c.ble.StopScan()
+		}
+	}
+
+	c.emitSnapshot()
+	return nil
+}
+
+// Close cleanly shuts down audio, restores hardware UserKeyMapping, stops HID/BLE, and saves config.
+func (c *Controller) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	held := c.modHeld
+	modCode := c.modCode
+	modFlag := c.modFlag
+	c.modHeld = false
+	guideCancel := c.guideCancel
+	c.guideCancel = nil
+	c.guidingPerm = nil
+	c.guideGen++
+	cfgSnapshot := cloneConfig(c.cfg)
+	cfgPath := c.cfgPath
+	c.mu.Unlock()
+
+	if guideCancel != nil {
+		guideCancel()
+	}
+	close(c.stopCh)
+
+	var saveErr error
+	if cfgPath != "" {
+		saveErr = config.SaveTo(cfgPath, cfgSnapshot)
+	}
+
+	if held {
+		_ = c.input.SendModifierState(modCode, modFlag, false)
+	}
+
+	c.gesture.Close()
+	_ = c.hid.RestoreVoiceKeyMapping()
+	c.hid.Stop()
+	_ = c.hid.Close()
+	_ = c.ble.Close()
+	_ = c.audio.Close()
+
+	waitDone := make(chan struct{})
+	go func() {
+		c.wg.Wait()
+		close(waitDone)
+	}()
+
+	timer := time.NewTimer(closeWaitTimeout)
+	defer timer.Stop()
+	select {
+	case <-waitDone:
+	case <-timer.C:
+		c.logger.Printf("controller close timed out waiting for background workers after %v", closeWaitTimeout)
+	}
+
+	return saveErr
+}
+
+// Snapshot returns an immutable point-in-time snapshot of the current controller state.
+// Returned slices/maps are shared copy-on-write snapshots and must be treated as read-only;
+// call Snapshot.Clone() if a mutable copy is required.
+func (c *Controller) Snapshot() Snapshot {
+	c.mu.Lock()
+	snap := c.snapshotLocked()
+	c.mu.Unlock()
+	return snap
+}
+
+func (c *Controller) snapshotLocked() Snapshot {
+	return Snapshot{
+		Config:                 c.cfgSnap,
+		ResolvedLang:           i18n.Resolve(c.cfg.Language),
+		Remote:                 c.remote,
+		AudioDevices:           c.audioDevices,
+		SelectedAudioUID:       c.selectedAudioUID,
+		HasVirtualAudioChannel: c.hasVirtualAudioChannel,
+		VirtualChannelKind:     c.virtualChannelKind,
+		PreferredVirtualName:   c.preferredVirtualName,
+		AudioLevel:             c.audioLevel,
+		TestTonePlaying:        c.testTonePlaying,
+		HIDStatus:              c.hidStatus,
+		Permissions:            c.permSnap,
+		GuidingPermission:      c.guidingPerm,
+		StartupState:           c.startupState,
+		StartupError:           c.startupError,
+		Notice:                 c.notice,
+	}
+}
+
+// Subscribe registers a listener invoked whenever state changes.
+func (c *Controller) Subscribe(fn func(Snapshot)) (unsubscribe func()) {
+	if fn == nil {
+		return func() {}
+	}
+	c.subMu.Lock()
+	c.nextSubID++
+	id := c.nextSubID
+	c.subs[id] = fn
+	c.rebuildSubsSnapLocked()
+	c.subMu.Unlock()
+
+	return func() {
+		c.subMu.Lock()
+		delete(c.subs, id)
+		c.rebuildSubsSnapLocked()
+		c.subMu.Unlock()
+	}
+}
+
+// SubscribeLevel registers a throttled (~25Hz) listener for real-time audio metering.
+func (c *Controller) SubscribeLevel(fn func(audio.LevelSnapshot)) (unsubscribe func()) {
+	if fn == nil {
+		return func() {}
+	}
+	c.subMu.Lock()
+	c.nextSubID++
+	id := c.nextSubID
+	c.levelSubs[id] = fn
+	c.rebuildLevelSubsSnapLocked()
+	c.subMu.Unlock()
+
+	return func() {
+		c.subMu.Lock()
+		delete(c.levelSubs, id)
+		c.rebuildLevelSubsSnapLocked()
+		c.subMu.Unlock()
+	}
+}
+
+func (c *Controller) rebuildSubsSnapLocked() {
+	if len(c.subs) == 0 {
+		c.subsSnap.Store(nil)
+		return
+	}
+	s := make([]func(Snapshot), 0, len(c.subs))
+	for _, fn := range c.subs {
+		s = append(s, fn)
+	}
+	c.subsSnap.Store(&s)
+}
+
+func (c *Controller) rebuildLevelSubsSnapLocked() {
+	if len(c.levelSubs) == 0 {
+		c.levelSubsSnap.Store(nil)
+		return
+	}
+	s := make([]func(audio.LevelSnapshot), 0, len(c.levelSubs))
+	for _, fn := range c.levelSubs {
+		s = append(s, fn)
+	}
+	c.levelSubsSnap.Store(&s)
+}
+
+func (c *Controller) emitSnapshot() {
+	ptr := c.subsSnap.Load()
+	if ptr == nil {
+		return
+	}
+	listeners := *ptr
+	snap := c.Snapshot()
+	for _, fn := range listeners {
+		fn(snap)
+	}
+}
+
+func (c *Controller) emitLevel(lvl audio.LevelSnapshot) {
+	ptr := c.levelSubsSnap.Load()
+	if ptr == nil {
+		return
+	}
+	for _, fn := range *ptr {
+		fn(lvl)
+	}
+}
+
+// ClearNotice clears any transient notice banner.
+func (c *Controller) ClearNotice() {
+	c.mu.Lock()
+	if c.notice == "" {
+		c.mu.Unlock()
+		return
+	}
+	c.notice = ""
+	c.mu.Unlock()
+	c.emitSnapshot()
+}
+
+// SetNotice displays a transient notice banner message in the UI.
+func (c *Controller) SetNotice(msg string) {
+	c.setNotice(msg)
+}
+
+func (c *Controller) setNotice(msg string) {
+	c.mu.Lock()
+	c.notice = msg
+	c.mu.Unlock()
+	c.emitSnapshot()
+}
+
+// StartScan begins scanning for nearby Xiaomi BLE remotes.
+func (c *Controller) StartScan() error {
+	c.clearNoticeSilent()
+	if err := c.ble.StartScan(); err != nil {
+		c.setNotice(err.Error())
+		return err
+	}
+	return nil
+}
+
+// StopScan stops an active BLE remote scan.
+func (c *Controller) StopScan() error {
+	err := c.ble.StopScan()
+	if err != nil {
+		c.setNotice(err.Error())
+	}
+	return err
+}
+
+// ConnectDevice connects to a discovered Xiaomi remote by peripheral ID.
+func (c *Controller) ConnectDevice(peripheralID string) error {
+	c.clearNoticeSilent()
+	if err := c.ble.Connect(peripheralID); err != nil {
+		c.setNotice(err.Error())
+		return err
+	}
+	return nil
+}
+
+// ReconnectNow triggers an immediate BLE reconnect attempt.
+func (c *Controller) ReconnectNow() error {
+	c.clearNoticeSilent()
+	if err := c.ble.ReconnectNow(); err != nil {
+		c.setNotice(err.Error())
+		return err
+	}
+	return nil
+}
+
+// Disconnect disconnects the currently connected remote without auto-reconnect.
+func (c *Controller) Disconnect() error {
+	c.clearNoticeSilent()
+	if err := c.ble.Disconnect(); err != nil {
+		c.setNotice(err.Error())
+		return err
+	}
+	return nil
+}
+
+// ForgetRemote forgets the saved remote identity, disconnects, and persists config.
+func (c *Controller) ForgetRemote() error {
+	if err := c.ble.ForgetDevice(); err != nil {
+		c.setNotice(err.Error())
+		return err
+	}
+
+	c.mu.Lock()
+	c.cfg.SavedRemote = nil
+	lang := i18n.Resolve(c.cfg.Language)
+	c.notice = i18n.T(lang, "settings.forget_remote_done")
+	c.saveConfigLocked()
+	c.mu.Unlock()
+
+	c.emitSnapshot()
+	return nil
+}
+
+// RefreshBattery triggers an immediate battery characteristic read on the connected remote.
+func (c *Controller) RefreshBattery() error {
+	err := c.ble.RefreshBattery()
+	if err != nil {
+		c.setNotice(err.Error())
+	}
+	return err
+}
+
+// RefreshAudioDevices re-enumerates output devices and selects a valid device if needed.
+func (c *Controller) RefreshAudioDevices() error {
+	devices, err := c.audio.ListDevices()
+	if err != nil {
+		c.setNotice(err.Error())
+		return err
+	}
+
+	c.mu.Lock()
+	c.setAudioDevicesLocked(devices)
+	curUID := c.selectedAudioUID
+	if curUID == "" {
+		curUID = c.cfg.SelectedAudioDeviceUID
+	}
+	targetUID := pickAudioDeviceUID(curUID, devices)
+	needSelect := targetUID != "" && (targetUID != curUID || c.audio.SelectedDevice() == nil)
+	c.mu.Unlock()
+
+	if needSelect {
+		if err := c.audio.SelectDevice(targetUID); err != nil {
+			c.logger.Printf("audio select on refresh warning: %v", err)
+		} else {
+			c.mu.Lock()
+			c.selectedAudioUID = targetUID
+			c.cfg.SelectedAudioDeviceUID = targetUID
+			c.saveConfigLocked()
+			c.mu.Unlock()
+		}
+	} else {
+		c.mu.Lock()
+		if !containsDeviceUID(devices, c.selectedAudioUID) {
+			c.selectedAudioUID = targetUID
+		}
+		c.mu.Unlock()
+	}
+
+	c.emitSnapshot()
+	return nil
+}
+
+// SelectAudioDevice binds audio output to uid and persists the selection.
+func (c *Controller) SelectAudioDevice(uid string) error {
+	if err := c.audio.SelectDevice(uid); err != nil {
+		c.setNotice(err.Error())
+		return err
+	}
+
+	c.mu.Lock()
+	c.selectedAudioUID = uid
+	c.cfg.SelectedAudioDeviceUID = uid
+	c.notice = ""
+	c.saveConfigLocked()
+	c.mu.Unlock()
+
+	c.emitSnapshot()
+	return nil
+}
+
+// SetVolumePercent updates output gain [0, 1000] and persists config.
+func (c *Controller) SetVolumePercent(percent int) {
+	clamped := audio.ClampVolumePercent(percent)
+	c.audio.SetVolumePercent(clamped)
+
+	c.mu.Lock()
+	c.cfg.OutputVolumePercent = clamped
+	c.saveConfigLocked()
+	c.mu.Unlock()
+
+	c.emitSnapshot()
+}
+
+// SetLocalMonitor enables or disables local speaker monitoring and persists config.
+func (c *Controller) SetLocalMonitor(enabled bool) error {
+	if err := c.audio.SetLocalMonitor(enabled); err != nil {
+		c.setNotice(err.Error())
+		return err
+	}
+
+	c.mu.Lock()
+	c.cfg.LocalMonitorEnabled = enabled
+	c.notice = ""
+	c.saveConfigLocked()
+	c.mu.Unlock()
+
+	c.emitSnapshot()
+	return nil
+}
+
+// ToggleTestTone plays or stops the 440Hz audio test tone.
+func (c *Controller) ToggleTestTone() error {
+	if c.audio.IsTestTonePlaying() {
+		c.audio.StopTestTone()
+		c.mu.Lock()
+		c.testTonePlaying = false
+		c.notice = ""
+		c.mu.Unlock()
+		c.emitSnapshot()
+		return nil
+	}
+
+	if err := c.audio.PlayTestTone(); err != nil {
+		c.setNotice(err.Error())
+		return err
+	}
+	c.mu.Lock()
+	c.testTonePlaying = true
+	c.notice = ""
+	c.mu.Unlock()
+	c.emitSnapshot()
+	return nil
+}
+
+// SetVoiceKeyMode updates the macOS voice trigger key mode and reapplies hardware key mapping.
+func (c *Controller) SetVoiceKeyMode(mode config.VoiceKeyMode) error {
+	c.mu.Lock()
+	c.cfg.VoiceKeyMode = mode
+	c.cfg.Clamp()
+	c.notice = ""
+	c.saveConfigLocked()
+	c.mu.Unlock()
+
+	err := c.applyVoiceKeyMapping()
+	c.emitSnapshot()
+	return err
+}
+
+// SetVoiceFnTapMode updates Fn Tap Mode (Typeless) and reapplies hardware key mapping.
+func (c *Controller) SetVoiceFnTapMode(enabled bool) error {
+	c.mu.Lock()
+	c.cfg.VoiceFnTapMode = enabled
+	c.notice = ""
+	c.saveConfigLocked()
+	c.mu.Unlock()
+
+	err := c.applyVoiceKeyMapping()
+	c.emitSnapshot()
+	return err
+}
+
+// SetCustomMappingEnabled toggles custom remote button mapping and persists config.
+func (c *Controller) SetCustomMappingEnabled(enabled bool) {
+	c.mu.Lock()
+	c.cfg.CustomMappingEnabled = enabled
+	c.notice = ""
+	c.saveConfigLocked()
+	c.mu.Unlock()
+
+	if !enabled {
+		c.gesture.Reset()
+	}
+	_ = c.applyVoiceKeyMapping()
+	c.emitSnapshot()
+}
+
+// SetButtonBinding updates a single remote button trigger binding and persists config.
+func (c *Controller) SetButtonBinding(button string, trigger config.ButtonTrigger, binding config.ButtonBinding) {
+	c.mu.Lock()
+	if c.cfg.ButtonBindings == nil {
+		c.cfg.ButtonBindings = make(map[string]map[config.ButtonTrigger]config.ButtonBinding)
+	}
+	perBtn := c.cfg.ButtonBindings[button]
+	if perBtn == nil {
+		perBtn = make(map[config.ButtonTrigger]config.ButtonBinding)
+		c.cfg.ButtonBindings[button] = perBtn
+	}
+	if binding.Action == "" || binding.Action == config.ActionDisabled {
+		delete(perBtn, trigger)
+		if trigger == config.TriggerSingle {
+			perBtn[trigger] = config.ButtonBinding{Action: config.ActionDisabled}
+		}
+	} else {
+		perBtn[trigger] = cloneBinding(binding)
+	}
+	bindingsCopy := cloneBindings(c.cfg.ButtonBindings)
+	c.notice = ""
+	c.saveConfigLocked()
+	c.mu.Unlock()
+
+	c.gesture.SetBindings(bindingsCopy)
+	c.emitSnapshot()
+}
+
+// ResetKeyBindings restores all remote button mappings to factory defaults.
+func (c *Controller) ResetKeyBindings() {
+	c.mu.Lock()
+	c.cfg.ResetBindings()
+	bindingsCopy := cloneBindings(c.cfg.ButtonBindings)
+	c.notice = ""
+	c.saveConfigLocked()
+	c.mu.Unlock()
+
+	c.gesture.Reset()
+	c.gesture.SetBindings(bindingsCopy)
+	c.emitSnapshot()
+}
+
+// RefreshPermissions triggers a synchronous permission probe and notifies subscribers.
+func (c *Controller) RefreshPermissions() permissions.Snapshot {
+	snap := c.perms.Probe()
+	c.mu.Lock()
+	closed := c.closed
+	if !closed {
+		c.permSnap = snap
+	}
+	c.mu.Unlock()
+	if !closed {
+		c.emitSnapshot()
+	}
+	return snap
+}
+
+// RequestRefreshPermissions queues an asynchronous non-blocking permission refresh.
+func (c *Controller) RequestRefreshPermissions() {
+	select {
+	case c.permReqCh <- struct{}{}:
+	default:
+	}
+}
+
+// RequestPermission prompts macOS for the specified permission and refreshes permission state.
+func (c *Controller) RequestPermission(kind permissions.Kind) bool {
+	ok := c.perms.Request(kind)
+	c.RefreshPermissions()
+	return ok
+}
+
+// OpenPermissionSettings opens System Settings to the privacy pane for kind.
+func (c *Controller) OpenPermissionSettings(kind permissions.Kind) error {
+	err := c.perms.OpenSettings(kind)
+	if err != nil {
+		c.setNotice(err.Error())
+	}
+	return err
+}
+
+// OpenBluetoothSettings opens macOS System Settings -> Bluetooth for pairing remotes.
+func (c *Controller) OpenBluetoothSettings() error {
+	err := c.openBluetoothSettings()
+	if err != nil {
+		c.setNotice(err.Error())
+	}
+	return err
+}
+
+// GuidePermission starts an interactive macOS authorization guide for kind.
+// Only one guide runs at a time; starting a new one cancels any active guide.
+func (c *Controller) GuidePermission(kind permissions.Kind) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	prevCancel := c.guideCancel
+	c.guideGen++
+	gen := c.guideGen
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	c.guideCancel = cancel
+	k := kind
+	c.guidingPerm = &k
+	c.notice = ""
+	c.mu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+
+	c.emitSnapshot()
+
+	// Never add GuidePermission to c.wg: permissionflow.Guide's deferred teardown
+	// calls mygo.RunOnMain synchronously, which would deadlock if Close() runs on
+	// the macOS main thread (e.g., OnWillQuit during "Quit & Reopen") and waits on c.wg.
+	go func() {
+		defer cancel()
+
+		c.mu.Lock()
+		closedAtStart := c.closed
+		c.mu.Unlock()
+		if closedAtStart {
+			return
+		}
+
+		tickerDone := make(chan struct{})
+		var tickerWg sync.WaitGroup
+		tickerWg.Add(1)
+		go func() {
+			defer tickerWg.Done()
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-c.stopCh:
+					return
+				case <-tickerDone:
+					return
+				case <-ticker.C:
+					c.mu.Lock()
+					closed := c.closed
+					c.mu.Unlock()
+					if closed {
+						return
+					}
+					c.RefreshPermissions()
+				}
+			}
+		}()
+
+		_, err := c.guidePermission(ctx, kind, "XiaomiMic")
+		close(tickerDone)
+		tickerWg.Wait()
+
+		c.mu.Lock()
+		closed := c.closed
+		isCurrent := !closed && c.guideGen == gen
+		if isCurrent {
+			c.guidingPerm = nil
+			c.guideCancel = nil
+			if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				c.notice = err.Error()
+			}
+		}
+		autoReconn := c.cfg.AutoReconnect
+		remoteConnected := c.remote.Connected
+		customMap := c.cfg.CustomMappingEnabled
+		c.mu.Unlock()
+
+		if closed {
+			return
+		}
+
+		snap := c.RefreshPermissions()
+		if snap.StatusFor(kind) == permissions.StatusGranted {
+			switch kind {
+			case permissions.KindBluetooth:
+				if autoReconn || !remoteConnected {
+					_ = c.ble.ReconnectNow()
+				}
+			case permissions.KindInputMonitoring, permissions.KindAccessibility:
+				if customMap {
+					c.requestHIDMapApply()
+				}
+			}
+		}
+	}()
+}
+
+// CancelPermissionGuide cancels any active permission authorization guide.
+func (c *Controller) CancelPermissionGuide() {
+	c.mu.Lock()
+	cancel := c.guideCancel
+	hadGuide := cancel != nil || c.guidingPerm != nil
+	c.guideCancel = nil
+	c.guidingPerm = nil
+	c.guideGen++
+	closed := c.closed
+	c.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if hadGuide && !closed {
+		c.emitSnapshot()
+	}
+}
+
+// RevealAppInFinder reveals the current XiaomiMic app bundle or binary in Finder.
+func (c *Controller) RevealAppInFinder() error {
+	err := c.revealApp()
+	if err != nil {
+		c.setNotice(err.Error())
+	}
+	return err
+}
+
+// SetLanguage updates the UI language preference and persists config.
+func (c *Controller) SetLanguage(lang i18n.Lang) {
+	c.mu.Lock()
+	c.cfg.Language = lang
+	c.cfg.Clamp()
+	c.notice = ""
+	c.saveConfigLocked()
+	resolved := i18n.Resolve(c.cfg.Language)
+	c.mu.Unlock()
+
+	permissions.SyncMygoLocale(resolved)
+	c.emitSnapshot()
+}
+
+// SetLaunchAtLogin registers or unregisters the macOS Login Item and persists config.
+func (c *Controller) SetLaunchAtLogin(enabled bool) error {
+	st, err := c.startup.SetEnabled(enabled)
+	c.mu.Lock()
+	c.startupState = st
+	if err != nil {
+		c.startupError = err.Error()
+		c.notice = err.Error()
+		// Keep requested preference synced if unbundled or requires approval.
+		c.cfg.LaunchAtLogin = enabled
+	} else {
+		c.startupError = ""
+		c.notice = ""
+		c.cfg.LaunchAtLogin = st.IsEnabled() || (enabled && st.NeedsApproval())
+	}
+	c.saveConfigLocked()
+	c.mu.Unlock()
+
+	c.emitSnapshot()
+	return err
+}
+
+// OpenLoginItemsSettings opens macOS System Settings -> Login Items.
+func (c *Controller) OpenLoginItemsSettings() error {
+	err := c.startup.OpenLoginItemsSettings()
+	if err != nil {
+		c.setNotice(err.Error())
+	}
+	return err
+}
+
+// SetShowDockIcon toggles Dock icon visibility and notifies the UI activation-policy hook.
+func (c *Controller) SetShowDockIcon(show bool) {
+	c.mu.Lock()
+	c.cfg.ShowDockIcon = show
+	c.notice = ""
+	c.saveConfigLocked()
+	hook := c.onDockIconChange
+	c.mu.Unlock()
+
+	if hook != nil {
+		hook(show)
+	}
+	c.emitSnapshot()
+}
+
+// SetOpenPanelAtLaunch toggles opening the menubar panel on startup.
+func (c *Controller) SetOpenPanelAtLaunch(open bool) {
+	c.mu.Lock()
+	c.cfg.OpenPanelAtLaunch = open
+	c.notice = ""
+	c.saveConfigLocked()
+	c.mu.Unlock()
+	c.emitSnapshot()
+}
+
+// SetAutoReconnect toggles automatic BLE reconnection with backoff.
+func (c *Controller) SetAutoReconnect(auto bool) {
+	c.ble.SetAutoReconnect(auto)
+	c.mu.Lock()
+	c.cfg.AutoReconnect = auto
+	c.notice = ""
+	c.saveConfigLocked()
+	c.mu.Unlock()
+	c.emitSnapshot()
+}
+
+// ResetAllSettings resets all configuration, audio preferences, key bindings, and saved remote to defaults.
+func (c *Controller) ResetAllSettings() error {
+	_ = c.ble.ForgetDevice()
+	c.ble.SetAutoReconnect(true)
+	if c.audio.IsTestTonePlaying() {
+		c.audio.StopTestTone()
+	}
+
+	def := config.DefaultConfig()
+	if st, err := c.startup.SetEnabled(false); err == nil {
+		c.mu.Lock()
+		c.startupState = st
+		c.startupError = ""
+		c.mu.Unlock()
+	}
+
+	devices, _ := c.audio.ListDevices()
+	selectedUID := pickAudioDeviceUID("", devices)
+	if selectedUID != "" {
+		if err := c.audio.SelectDevice(selectedUID); err == nil {
+			def.SelectedAudioDeviceUID = selectedUID
+		} else {
+			selectedUID = ""
+		}
+	}
+	c.audio.SetVolumePercent(def.OutputVolumePercent)
+	_ = c.audio.SetLocalMonitor(def.LocalMonitorEnabled)
+
+	c.mu.Lock()
+	c.cfg = def
+	c.setAudioDevicesLocked(devices)
+	c.selectedAudioUID = selectedUID
+	c.testTonePlaying = false
+	c.notice = ""
+	c.saveConfigLocked()
+	hook := c.onDockIconChange
+	resolved := i18n.Resolve(def.Language)
+	c.mu.Unlock()
+
+	permissions.SyncMygoLocale(resolved)
+
+	c.gesture.Reset()
+	c.gesture.SetBindings(def.ButtonBindings)
+	_ = c.applyVoiceKeyMapping()
+
+	if hook != nil {
+		hook(def.ShowDockIcon)
+	}
+	c.emitSnapshot()
+	return nil
+}
+
+func (c *Controller) handleBLEStateChange(st ble.DeviceState) {
+	var needSave bool
+	var needHIDMap bool
+	var savedID, savedName string
+	var savedModel atvv.RemoteModel
+
+	c.mu.Lock()
+	prevConnected := c.remote.Connected
+	prevPhase := c.remote.Phase
+	c.remote = st.Clone()
+
+	if st.Connected && st.Phase == ble.PhaseReady && st.PeripheralID != "" {
+		if c.cfg.SavedRemote == nil ||
+			c.cfg.SavedRemote.PeripheralID != st.PeripheralID ||
+			c.cfg.SavedRemote.Name != st.Name ||
+			c.cfg.SavedRemote.Model != string(st.Model) {
+			c.cfg.SavedRemote = &config.SavedRemote{
+				Model:          string(st.Model),
+				Name:           st.Name,
+				IdentifierHash: st.IdentifierHash,
+				PeripheralID:   st.PeripheralID,
+			}
+			c.saveConfigLocked()
+			needSave = true
+			savedID = st.PeripheralID
+			savedName = st.Name
+			savedModel = st.Model
+		}
+		if !prevConnected || prevPhase != ble.PhaseReady {
+			needHIDMap = true
+		}
+	}
+	c.mu.Unlock()
+
+	if needSave {
+		c.ble.SetSavedPeripheral(savedID, savedName, savedModel)
+	}
+	if needHIDMap {
+		c.requestHIDMapApply()
+	}
+	c.emitSnapshot()
+}
+
+func (c *Controller) handleVoiceStart(gen uint64) {
+	c.audio.BeginVoiceSession(gen)
+
+	c.mu.Lock()
+	c.voiceGen = gen
+	mode := c.cfg.VoiceKeyMode
+	fnTap := c.cfg.VoiceFnTapMode
+
+	var releasePrev bool
+	var prevCode uint16
+	var prevFlag uint64
+	if c.modHeld {
+		releasePrev = true
+		prevCode = c.modCode
+		prevFlag = c.modFlag
+		c.modHeld = false
+	}
+
+	var sendTap bool
+	var holdNew bool
+	var newCode uint16
+	var newFlag uint64
+	if mode == config.VoiceKeyFn {
+		if fnTap {
+			sendTap = true
+		}
+	} else if code, flag, ok := input.VoiceModifierSpec(mode); ok {
+		holdNew = true
+		newCode = code
+		newFlag = flag
+		c.modHeld = true
+		c.modCode = code
+		c.modFlag = flag
+	}
+	c.mu.Unlock()
+
+	if releasePrev {
+		_ = c.input.SendModifierState(prevCode, prevFlag, false)
+	}
+	if sendTap {
+		if err := c.input.SendModifierTap(input.KeyCodeFn, input.ModFn); err != nil {
+			c.logger.Printf("voice fn tap start warning: %v", err)
+		}
+	} else if holdNew {
+		if err := c.input.SendModifierState(newCode, newFlag, true); err != nil {
+			c.logger.Printf("voice modifier down warning: %v", err)
+		}
+	}
+}
+
+func (c *Controller) handleVoicePCM(gen uint64, samples []int16) {
+	c.audio.EnqueueVoicePCM(gen, samples)
+}
+
+func (c *Controller) handleVoiceStop(gen uint64, reason atvv.StopReason) {
+	if reason == atvv.StopReasonRemoteRelease {
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			c.audio.EndVoiceSessionDrain(gen, voiceDrainTimeout)
+			c.finishVoiceTrigger(gen)
+		}()
+		return
+	}
+
+	c.audio.ForceStopVoiceSession(gen)
+	c.finishVoiceTrigger(gen)
+}
+
+func (c *Controller) finishVoiceTrigger(gen uint64) {
+	c.mu.Lock()
+	if c.closed || c.voiceGen != gen {
+		c.mu.Unlock()
+		return
+	}
+	mode := c.cfg.VoiceKeyMode
+	fnTap := c.cfg.VoiceFnTapMode
+
+	var sendTap bool
+	var releaseMod bool
+	var modCode uint16
+	var modFlag uint64
+
+	if mode == config.VoiceKeyFn && fnTap {
+		sendTap = true
+	} else if c.modHeld {
+		releaseMod = true
+		modCode = c.modCode
+		modFlag = c.modFlag
+		c.modHeld = false
+	}
+	c.mu.Unlock()
+
+	if sendTap {
+		if err := c.input.SendModifierTap(input.KeyCodeFn, input.ModFn); err != nil {
+			c.logger.Printf("voice fn tap stop warning: %v", err)
+		}
+	} else if releaseMod {
+		if err := c.input.SendModifierState(modCode, modFlag, false); err != nil {
+			c.logger.Printf("voice modifier up warning: %v", err)
+		}
+	}
+}
+
+func (c *Controller) handleAudioLevel(lvl audio.LevelSnapshot) {
+	now := time.Now()
+	toneNow := c.audio.IsTestTonePlaying()
+
+	c.mu.Lock()
+	c.audioLevel = lvl
+	toneChanged := c.testTonePlaying != toneNow
+	if toneChanged {
+		c.testTonePlaying = toneNow
+	}
+	shouldEmitLevel := !lvl.Active || c.lastLevelEmit.IsZero() || now.Sub(c.lastLevelEmit) >= levelEmitMinSpacing
+	if shouldEmitLevel {
+		c.lastLevelEmit = now
+	}
+	c.mu.Unlock()
+
+	if shouldEmitLevel {
+		c.emitLevel(lvl)
+	}
+	if toneChanged {
+		c.emitSnapshot()
+	}
+}
+
+func (c *Controller) handleHIDReport(usages []uint16) {
+	c.mu.Lock()
+	enabled := c.cfg.CustomMappingEnabled && c.permSnap.CanMapButtons()
+	c.mu.Unlock()
+	if !enabled {
+		return
+	}
+
+	c.gesture.HandleHIDUsages(usages)
+}
+
+func (c *Controller) handleHIDStatusChange(st hid.Status) {
+	c.mu.Lock()
+	prevConnected := c.hidStatus.Connected
+	c.hidStatus = st
+	c.mu.Unlock()
+
+	if st.Connected && (!prevConnected || !st.VoiceRemapActive) {
+		c.requestHIDMapApply()
+	}
+	c.emitSnapshot()
+}
+
+func (c *Controller) handleGestureEvent(ev keymap.GestureEvent) {
+	c.mu.Lock()
+	if c.closed || !c.cfg.CustomMappingEnabled || !c.permSnap.CanMapButtons() {
+		c.mu.Unlock()
+		return
+	}
+	var binding config.ButtonBinding
+	if perBtn := c.cfg.ButtonBindings[string(ev.Button)]; perBtn != nil {
+		binding = perBtn[ev.Trigger]
+	}
+	if binding.Action == "" || binding.Action == config.ActionDisabled {
+		c.mu.Unlock()
+		return
+	}
+	binding = cloneBinding(binding)
+	c.mu.Unlock()
+
+	select {
+	case c.actionCh <- binding:
+	default:
+		c.logger.Printf("action queue full, dropping binding %s", binding.Action)
+	}
+}
+
+func (c *Controller) actionWorker() {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case binding := <-c.actionCh:
+			c.mu.Lock()
+			closed := c.closed
+			c.mu.Unlock()
+			if closed {
+				return
+			}
+			if err := c.input.Execute(binding); err != nil {
+				c.logger.Printf("execute binding %s failed: %v", binding.Action, err)
+			}
+		}
+	}
+}
+
+func (c *Controller) permWorker() {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case <-c.permReqCh:
+			c.mu.Lock()
+			closed := c.closed
+			c.mu.Unlock()
+			if closed {
+				return
+			}
+			c.RefreshPermissions()
+		}
+	}
+}
+
+func (c *Controller) hidMapWorker() {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case <-c.hidMapCh:
+			c.mu.Lock()
+			closed := c.closed
+			c.mu.Unlock()
+			if closed {
+				return
+			}
+			_ = c.applyVoiceKeyMapping()
+			c.emitSnapshot()
+		}
+	}
+}
+
+func (c *Controller) requestHIDMapApply() {
+	select {
+	case c.hidMapCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Controller) applyVoiceKeyMapping() error {
+	c.mu.Lock()
+	mode := c.cfg.VoiceKeyMode
+	fnTap := c.cfg.VoiceFnTapMode
+	suppressPower := c.cfg.CustomMappingEnabled
+	hidConnected := c.hidStatus.Connected
+	bleConnected := c.remote.Connected
+	c.mu.Unlock()
+
+	err := c.hid.ApplyVoiceKeyMapping(mode, fnTap, suppressPower)
+	c.mu.Lock()
+	c.hidStatus = c.hid.Status()
+	if err != nil {
+		if (hidConnected || bleConnected) && !strings.Contains(err.Error(), "no matching Xiaomi HID service found") {
+			c.notice = fmt.Sprintf("HID voice remap: %v", err)
+		}
+	}
+	c.mu.Unlock()
+	return err
+}
+
+func (c *Controller) setAudioDevicesLocked(devices []audio.DeviceInfo) {
+	if len(devices) > 0 {
+		cp := make([]audio.DeviceInfo, len(devices))
+		copy(cp, devices)
+		c.audioDevices = cp
+	} else {
+		c.audioDevices = nil
+	}
+	pref := audio.FindPreferredVirtualDevice(c.audioDevices)
+	if pref != nil {
+		c.hasVirtualAudioChannel = true
+		c.virtualChannelKind = pref.ChannelKind
+		c.preferredVirtualName = pref.Name
+	} else {
+		c.hasVirtualAudioChannel = false
+		c.virtualChannelKind = audio.ChannelNone
+		c.preferredVirtualName = ""
+	}
+}
+
+func (c *Controller) clearNoticeSilent() {
+	c.mu.Lock()
+	c.notice = ""
+	c.mu.Unlock()
+}
+
+func (c *Controller) saveConfigLocked() {
+	c.cfgSnap = cloneConfig(c.cfg)
+	if c.cfgPath == "" {
+		return
+	}
+	if err := config.SaveTo(c.cfgPath, c.cfg); err != nil {
+		c.logger.Printf("save config failed: %v", err)
+	}
+}
+
+func pickAudioDeviceUID(preferredUID string, devices []audio.DeviceInfo) string {
+	if preferredUID != "" && containsDeviceUID(devices, preferredUID) {
+		return preferredUID
+	}
+	for _, d := range devices {
+		if d.IsRecommended {
+			return d.UID
+		}
+	}
+	for _, d := range devices {
+		if d.IsVirtual {
+			return d.UID
+		}
+	}
+	if len(devices) > 0 {
+		return devices[0].UID
+	}
+	return ""
+}
+
+func containsDeviceUID(devices []audio.DeviceInfo, uid string) bool {
+	for _, d := range devices {
+		if d.UID == uid {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneConfig(src config.Config) config.Config {
+	out := src
+	out.ButtonBindings = cloneBindings(src.ButtonBindings)
+	if src.SavedRemote != nil {
+		sr := *src.SavedRemote
+		out.SavedRemote = &sr
+	}
+	return out
+}
+
+func cloneBinding(b config.ButtonBinding) config.ButtonBinding {
+	if b.Shortcut != nil {
+		sc := *b.Shortcut
+		b.Shortcut = &sc
+	}
+	return b
+}
+
+func cloneBindings(src map[string]map[config.ButtonTrigger]config.ButtonBinding) map[string]map[config.ButtonTrigger]config.ButtonBinding {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]map[config.ButtonTrigger]config.ButtonBinding, len(src))
+	for btn, triggers := range src {
+		inner := make(map[config.ButtonTrigger]config.ButtonBinding, len(triggers))
+		for tr, b := range triggers {
+			inner[tr] = cloneBinding(b)
+		}
+		dst[btn] = inner
+	}
+	return dst
+}

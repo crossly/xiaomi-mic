@@ -1,0 +1,27 @@
+#ifndef XIAOMIMIC_AUDIO_DEVICES_DARWIN_H
+#define XIAOMIMIC_AUDIO_DEVICES_DARWIN_H
+
+#include <stdint.h>
+
+typedef struct {
+    uint32_t id;
+    char *uid;
+    char *name;
+    int output_channels;
+    int input_channels;
+    uint32_t transport_type;
+    int is_virtual;
+} AudioDeviceInfoC;
+
+typedef struct {
+    AudioDeviceInfoC *items;
+    int count;
+    int status;
+} AudioDeviceListC;
+
+AudioDeviceListC audio_list_devices(void);
+void audio_free_device_list(AudioDeviceListC list);
+int audio_ensure_unity_volume(uint32_t device_id);
+uint32_t audio_default_output_device_id(void);
+
+#endif

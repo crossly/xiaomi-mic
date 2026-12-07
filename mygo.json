@@ -1,0 +1,15 @@
+{
+  "name": "XiaomiMic",
+  "identifier": "com.xiaomimic.app",
+  "icon": "assets/AppIcon.png",
+  "out": "dist",
+  "macos": {
+    "infoPlist": {
+      "LSUIElement": true,
+      "LSMinimumSystemVersion": "13.0",
+      "CFBundleDisplayName": "XiaomiMic",
+      "NSBluetoothAlwaysUsageDescription": "XiaomiMic needs Bluetooth access to connect to your Xiaomi Bluetooth remote and receive voice audio.",
+      "NSMicrophoneUsageDescription": "XiaomiMic uses audio permissions to test and bridge microphone audio streams."
+    }
+  }
+}
