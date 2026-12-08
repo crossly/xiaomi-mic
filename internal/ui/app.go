@@ -17,6 +17,7 @@ import (
 	"xiaomi-mic/internal/core"
 	"xiaomi-mic/internal/i18n"
 	"xiaomi-mic/internal/permissions"
+	"xiaomi-mic/internal/updater"
 )
 
 const (
@@ -395,6 +396,10 @@ func (a *AppUI) buildContextMenu(snap core.Snapshot, panelOpen bool) *mygo.Menu 
 	}
 
 	launchChecked := snap.StartupState.IsEnabled() || snap.Config.LaunchAtLogin
+	updateLabel := i18n.T(lang, "tray.check_updates")
+	if snap.Update.Status == updater.StatusAvailable && snap.Update.Latest != nil {
+		updateLabel = i18n.Tf(lang, "tray.update_available", snap.Update.Latest.Version)
+	}
 
 	items = append(items,
 		mygo.Separator(),
@@ -434,6 +439,18 @@ func (a *AppUI) buildContextMenu(snap core.Snapshot, panelOpen bool) *mygo.Menu 
 			Label: i18n.T(lang, "tray.check_permissions"),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				a.OpenPanelOnTab(TabPermissions)
+			},
+		},
+		&mygo.MenuItem{
+			Label: updateLabel,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.OpenPanelOnTab(TabSettings)
+				if snap.Update.Status != updater.StatusAvailable &&
+					snap.Update.Status != updater.StatusChecking &&
+					snap.Update.Status != updater.StatusDownloading &&
+					snap.Update.Status != updater.StatusInstalling {
+					a.ctrl.CheckForUpdates(false)
+				}
 			},
 		},
 		mygo.Separator(),

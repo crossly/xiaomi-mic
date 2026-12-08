@@ -1,12 +1,15 @@
 package ui
 
 import (
+	"math"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"xiaomi-mic/internal/atvv"
 	"xiaomi-mic/internal/i18n"
 	"xiaomi-mic/internal/startup"
+	"xiaomi-mic/internal/updater"
 )
 
 func (a *AppUI) renderSettingsTab(vibrant ui.Reader[bool]) {
@@ -118,7 +121,99 @@ func (a *AppUI) renderSettingsTab(vibrant ui.Reader[bool]) {
 		})
 	})
 
-	// 3. Saved Remote Card (shown only when a remote is saved)
+	// 3. Software Update Card
+	cardColumn(vibrant, func() {
+		ui.Row().Style(rowBetweenStyle).Children(func() {
+			ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+				ui.Text(func() string {
+					return i18n.T(a.lang.Get(), "settings.updates")
+				}).Style(sectionTitleStyle)
+
+				ui.Text(func() string {
+					lang := a.lang.Get()
+					u := a.snap.Get().Update
+					cur := u.CurrentVersion
+					if cur == "" {
+						cur = "0.0.0"
+					}
+					switch u.Status {
+					case updater.StatusChecking:
+						return i18n.T(lang, "settings.checking_updates")
+					case updater.StatusUpToDate:
+						return i18n.Tf(lang, "settings.up_to_date", cur)
+					case updater.StatusAvailable:
+						if u.Latest != nil {
+							return i18n.Tf(lang, "settings.update_available", u.Latest.Version)
+						}
+						return i18n.Tf(lang, "settings.current_version", cur)
+					case updater.StatusDownloading:
+						pct := int(math.Round(u.Progress * 100))
+						return i18n.Tf(lang, "settings.downloading_update", pct)
+					case updater.StatusInstalling:
+						return i18n.T(lang, "settings.installing_update")
+					case updater.StatusError:
+						return i18n.Tf(lang, "settings.update_failed", u.Error)
+					default:
+						return i18n.Tf(lang, "settings.current_version", cur)
+					}
+				}).Style(mutedTextStyle)
+			})
+
+			ui.Show(func() bool {
+				st := a.snap.Get().Update.Status
+				return st != updater.StatusChecking && st != updater.StatusDownloading && st != updater.StatusInstalling
+			}, func() {
+				ui.Button(func() string {
+					return i18n.T(a.lang.Get(), "settings.check_updates")
+				}).Style(compactButtonStyle).OnClick(func() {
+					a.ctrl.CheckForUpdates(false)
+				})
+			})
+		})
+
+		ui.Show(func() bool {
+			u := a.snap.Get().Update
+			return u.Status == updater.StatusAvailable && u.Latest != nil
+		}, func() {
+			ui.Column().Style(s.Gap(6)).Children(func() {
+				ui.Row().Style(rowCenterStyle).Children(func() {
+					ui.Show(func() bool {
+						u := a.snap.Get().Update
+						return u.CanSelfUpdate && u.Latest != nil && u.Latest.AssetURL != ""
+					}, func() {
+						ui.Button(func() string {
+							return i18n.T(a.lang.Get(), "settings.update_now")
+						}).Style(compactButtonStyle, s.TextColor(s.Palette.Accent)).OnClick(func() {
+							go func() { _ = a.ctrl.InstallUpdate() }()
+						})
+					})
+
+					ui.Show(func() bool {
+						u := a.snap.Get().Update
+						return !u.CanSelfUpdate || u.Latest == nil || u.Latest.AssetURL == ""
+					}, func() {
+						ui.Button(func() string {
+							return i18n.T(a.lang.Get(), "settings.download_release")
+						}).Style(compactButtonStyle, s.TextColor(s.Palette.Accent)).OnClick(func() {
+							go func() { _ = a.ctrl.OpenReleasePage() }()
+						})
+					})
+
+					ui.Button(func() string {
+						return i18n.T(a.lang.Get(), "settings.release_page")
+					}).Style(compactButtonStyle).OnClick(func() {
+						go func() { _ = a.ctrl.OpenReleasePage() }()
+					})
+				})
+
+				ui.Text(func() string {
+					return i18n.T(a.lang.Get(), "settings.update_adhoc_note")
+				}).Style(mutedTextStyle)
+			})
+		})
+	})
+
+	// 4. Saved Remote Card (shown only when a remote is saved)
 	ui.Show(func() bool {
 		return a.snap.Get().Config.SavedRemote != nil
 	}, func() {

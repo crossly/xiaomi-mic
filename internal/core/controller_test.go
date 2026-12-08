@@ -19,6 +19,7 @@ import (
 	"xiaomi-mic/internal/keymap"
 	"xiaomi-mic/internal/permissions"
 	"xiaomi-mic/internal/startup"
+	"xiaomi-mic/internal/updater"
 )
 
 type mockBLE struct {
@@ -1267,6 +1268,99 @@ func TestControllerCorruptConfigPreservedOnCloseAndBackedUpOnSave(t *testing.T) 
 	}
 	if loaded.OutputVolumePercent != 180 {
 		t.Fatalf("OutputVolumePercent = %d, want 180", loaded.OutputVolumePercent)
+	}
+}
+
+type mockUpdater struct {
+	curVer     string
+	canSelf    bool
+	checkRel   *updater.ReleaseInfo
+	checkAvail bool
+	checkErr   error
+	installErr error
+	installed  []updater.ReleaseInfo
+	mu         sync.Mutex
+}
+
+func (m *mockUpdater) CurrentVersion() string { return m.curVer }
+func (m *mockUpdater) CanSelfUpdate() bool    { return m.canSelf }
+func (m *mockUpdater) Check(ctx context.Context) (*updater.ReleaseInfo, bool, error) {
+	return m.checkRel, m.checkAvail, m.checkErr
+}
+func (m *mockUpdater) Install(ctx context.Context, rel updater.ReleaseInfo, onProgress func(downloaded, total int64)) error {
+	if onProgress != nil {
+		onProgress(50, 100)
+		onProgress(100, 100)
+	}
+	m.mu.Lock()
+	m.installed = append(m.installed, rel)
+	m.mu.Unlock()
+	return m.installErr
+}
+
+func TestControllerUpdateCheckInstallAndOpenReleasePage(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	upd := &mockUpdater{
+		curVer:  "0.1.1",
+		canSelf: true,
+		checkRel: &updater.ReleaseInfo{
+			Version:   "0.1.2",
+			TagName:   "v0.1.2",
+			HTMLURL:   "https://example.test/releases/v0.1.2",
+			AssetName: "XiaomiMic-0.1.2-darwin-arm64.zip",
+			AssetURL:  "https://example.test/arm64.zip",
+			AssetSize: 100,
+		},
+		checkAvail: true,
+	}
+
+	var openedURL string
+	quitCalled := make(chan struct{}, 1)
+	deps := coreDepsWithMocks(newMockBLE(), newMockAudio(nil), newMockHID(), &mockPerms{})
+	deps.Updater = upd
+	deps.OpenURL = func(rawURL string) error {
+		openedURL = rawURL
+		return nil
+	}
+	deps.OnRequestQuit = func() {
+		select {
+		case quitCalled <- struct{}{}:
+		default:
+		}
+	}
+
+	ctrl := NewControllerWithDeps(cfgPath, deps)
+	if err := ctrl.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = ctrl.Close() }()
+
+	ctrl.CheckForUpdates(false)
+	waitUntil(t, time.Second, func() bool {
+		return ctrl.Snapshot().Update.Status == updater.StatusAvailable
+	})
+	snap := ctrl.Snapshot()
+	if snap.Update.Latest == nil || snap.Update.Latest.Version != "0.1.2" {
+		t.Fatalf("unexpected update snapshot: %+v", snap.Update)
+	}
+
+	if err := ctrl.OpenReleasePage(); err != nil {
+		t.Fatalf("OpenReleasePage: %v", err)
+	}
+	if openedURL != "https://example.test/releases/v0.1.2" {
+		t.Fatalf("openedURL = %q, want https://example.test/releases/v0.1.2", openedURL)
+	}
+
+	if err := ctrl.InstallUpdate(); err != nil {
+		t.Fatalf("InstallUpdate: %v", err)
+	}
+	select {
+	case <-quitCalled:
+	case <-time.After(time.Second):
+		t.Fatal("expected OnRequestQuit to be called after InstallUpdate succeeds")
+	}
+	if got := ctrl.Snapshot().Update.Status; got != updater.StatusInstalling {
+		t.Fatalf("Update.Status = %q, want installing", got)
 	}
 }
 

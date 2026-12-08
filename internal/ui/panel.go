@@ -9,6 +9,7 @@ import (
 
 	"xiaomi-mic/internal/ble"
 	"xiaomi-mic/internal/i18n"
+	"xiaomi-mic/internal/updater"
 )
 
 // RenderPanel builds the reactive native UI tree for the menubar popover window.
@@ -51,6 +52,45 @@ func (a *AppUI) RenderPanel() {
 			)
 
 			ui.Spacer()
+
+			// Conditional update available badge
+			ui.Show(func() bool {
+				u := a.snap.Get().Update
+				return u.Status == updater.StatusAvailable && u.Latest != nil
+			}, func() {
+				ui.Row().
+					Label("Update Available").
+					Style(
+						s.Align(s.Center),
+						s.Gap(4),
+						s.Padding(3, 8),
+						s.Radius(999),
+						s.Background(s.Palette.Accent.Alpha(0.16)),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Accent.Alpha(0.35)),
+						s.Cursor(s.CursorDefault),
+						s.NoShrink(true),
+						s.Hover(s.Background(s.Palette.Accent.Alpha(0.24))),
+					).
+					OnClick(func() {
+						a.activeTab.Set(TabSettings)
+					}).
+					Children(func() {
+						ui.Text(func() string {
+							u := a.snap.Get().Update
+							if u.Latest != nil && u.Latest.Version != "" {
+								return "v" + u.Latest.Version
+							}
+							return "Update"
+						}).Style(
+							s.FontSize(11),
+							s.FontWeight(s.Semibold),
+							s.TextColor(s.Palette.Accent),
+							s.SingleLine(true),
+							s.FontFeatures("tnum"),
+						)
+					})
+			})
 
 			// Conditional permission warning badge (only when missing > 0)
 			ui.Show(func() bool {

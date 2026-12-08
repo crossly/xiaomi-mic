@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"time"
 
 	"github.com/egoist/mygo"
 
@@ -18,7 +19,10 @@ func main() {
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	mygo.App.OnWindowAllClosed(func() {})
 
-	ctrl := core.NewController("")
+	ctrl := core.NewControllerWithDeps("", core.Deps{
+		AppVersion:    appVersion,
+		OnRequestQuit: mygo.App.Quit,
+	})
 	ui := appUI.NewAppUI(ctrl)
 
 	mygo.App.WhenReady(func() {
@@ -28,6 +32,9 @@ func main() {
 		if err := ui.Attach(); err != nil {
 			log.Fatal("tray attach: ", err)
 		}
+		time.AfterFunc(5*time.Second, func() {
+			ctrl.CheckForUpdates(true)
+		})
 	})
 
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {

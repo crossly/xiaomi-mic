@@ -21,6 +21,7 @@ import (
 	"xiaomi-mic/internal/keymap"
 	"xiaomi-mic/internal/permissions"
 	"xiaomi-mic/internal/startup"
+	"xiaomi-mic/internal/updater"
 )
 
 const (
@@ -46,6 +47,7 @@ type Snapshot struct {
 	GuidingPermission      *permissions.Kind
 	StartupState           startup.State
 	StartupError           string
+	Update                 updater.State
 	Notice                 string
 }
 
@@ -54,6 +56,7 @@ func (s Snapshot) Clone() Snapshot {
 	out := s
 	out.Config = cloneConfig(s.Config)
 	out.Remote = s.Remote.Clone()
+	out.Update = s.Update.Clone()
 	if len(s.AudioDevices) > 0 {
 		out.AudioDevices = make([]audio.DeviceInfo, len(s.AudioDevices))
 		copy(out.AudioDevices, s.AudioDevices)
@@ -134,20 +137,32 @@ type StartupClient interface {
 	OpenLoginItemsSettings() error
 }
 
+// UpdaterClient abstracts GitHub Release update checking and installation for unit testing.
+type UpdaterClient interface {
+	CurrentVersion() string
+	CanSelfUpdate() bool
+	Check(ctx context.Context) (*updater.ReleaseInfo, bool, error)
+	Install(ctx context.Context, rel updater.ReleaseInfo, onProgress func(downloaded, total int64)) error
+}
+
 // Deps supplies optional subsystem dependencies (primarily for testing).
 type Deps struct {
-	BLE              BLEManager
-	Audio            AudioBridge
-	HID              HIDMonitor
-	Input            InputInjector
-	Permissions      PermissionsClient
-	Startup          StartupClient
-	GestureClock     keymap.Clock
-	Logger           *log.Logger
+	AppVersion            string
+	BLE                   BLEManager
+	Audio                 AudioBridge
+	HID                   HIDMonitor
+	Input                 InputInjector
+	Permissions           PermissionsClient
+	Startup               StartupClient
+	Updater               UpdaterClient
+	GestureClock          keymap.Clock
+	Logger                *log.Logger
 	OnDockIconChange      func(show bool)
+	OnRequestQuit         func()
 	GuidePermission       func(ctx context.Context, kind permissions.Kind, appName string) (permissions.Status, error)
 	RevealApp             func() error
 	OpenBluetoothSettings func() error
+	OpenURL               func(rawURL string) error
 }
 
 type realHIDMonitor struct {
@@ -211,12 +226,15 @@ type Controller struct {
 	input   InputInjector
 	perms   PermissionsClient
 	startup StartupClient
+	updater UpdaterClient
 	gesture *keymap.GestureEngine
 
 	onDockIconChange      func(show bool)
+	onRequestQuit         func()
 	guidePermission       func(ctx context.Context, kind permissions.Kind, appName string) (permissions.Status, error)
 	revealApp             func() error
 	openBluetoothSettings func() error
+	openURL               func(rawURL string) error
 
 	mu                     sync.Mutex
 	started                bool
@@ -240,6 +258,9 @@ type Controller struct {
 	guideGen               uint64
 	startupState           startup.State
 	startupError           string
+	updateState            updater.State
+	updateCancel           context.CancelFunc
+	lastUpdateProgressEmit time.Time
 	notice                 string
 
 	voiceGen uint64
@@ -351,6 +372,18 @@ func NewControllerWithDeps(cfgPath string, deps Deps) *Controller {
 		openBTSettingsFn = permissions.OpenBluetoothSettings
 	}
 
+	upd := deps.Updater
+	if upd == nil {
+		upd = updater.New(updater.Options{
+			CurrentVersion: deps.AppVersion,
+		})
+	}
+
+	openURLFn := deps.OpenURL
+	if openURLFn == nil {
+		openURLFn = updater.OpenURL
+	}
+
 	c := &Controller{
 		cfgPath:               cfgPath,
 		logger:                logger,
@@ -360,16 +393,24 @@ func NewControllerWithDeps(cfgPath string, deps Deps) *Controller {
 		input:                 inj,
 		perms:                 perms,
 		startup:               st,
+		updater:               upd,
 		onDockIconChange:      deps.OnDockIconChange,
+		onRequestQuit:         deps.OnRequestQuit,
 		guidePermission:       guideFn,
 		revealApp:             revealFn,
 		openBluetoothSettings: openBTSettingsFn,
-		cfg:              cfg,
-		cfgSnap:          cloneConfig(cfg),
-		cfgLoadFailed:    cfgLoadFailed,
-		remote:           bleMgr.State().Clone(),
-		hidStatus:        hidMon.Status(),
-		startupState:     startup.StateNotRegistered,
+		openURL:               openURLFn,
+		cfg:                   cfg,
+		cfgSnap:               cloneConfig(cfg),
+		cfgLoadFailed:         cfgLoadFailed,
+		remote:                bleMgr.State().Clone(),
+		hidStatus:             hidMon.Status(),
+		startupState:          startup.StateNotRegistered,
+		updateState: updater.State{
+			Status:         updater.StatusIdle,
+			CurrentVersion: upd.CurrentVersion(),
+			CanSelfUpdate:  upd.CanSelfUpdate(),
+		},
 		subs:             make(map[uint64]func(Snapshot)),
 		levelSubs:        make(map[uint64]func(audio.LevelSnapshot)),
 		actionCh:         make(chan config.ButtonBinding, 32),
@@ -541,6 +582,8 @@ func (c *Controller) Close() error {
 	c.guideCancel = nil
 	c.guidingPerm = nil
 	c.guideGen++
+	updateCancel := c.updateCancel
+	c.updateCancel = nil
 	cfgSnapshot := cloneConfig(c.cfg)
 	cfgPath := c.cfgPath
 	shouldSave := cfgPath != "" && !c.cfgLoadFailed && c.cfgDirty
@@ -549,6 +592,9 @@ func (c *Controller) Close() error {
 
 	if guideCancel != nil {
 		guideCancel()
+	}
+	if updateCancel != nil {
+		updateCancel()
 	}
 	close(c.stopCh)
 
@@ -612,6 +658,7 @@ func (c *Controller) snapshotLocked() Snapshot {
 		GuidingPermission:      c.guidingPerm,
 		StartupState:           c.startupState,
 		StartupError:           c.startupError,
+		Update:                 c.updateState.Clone(),
 		Notice:                 c.notice,
 	}
 }
@@ -1256,6 +1303,189 @@ func (c *Controller) SetAutoReconnect(auto bool) {
 	c.saveConfigLocked()
 	c.mu.Unlock()
 	c.emitSnapshot()
+}
+
+// CheckForUpdates queries GitHub Releases asynchronously for a newer version.
+// When silent is true (e.g. startup background check), transient network errors stay hidden.
+func (c *Controller) CheckForUpdates(silent bool) {
+	c.mu.Lock()
+	if c.closed || c.updater == nil {
+		c.mu.Unlock()
+		return
+	}
+	switch c.updateState.Status {
+	case updater.StatusChecking, updater.StatusDownloading, updater.StatusInstalling:
+		c.mu.Unlock()
+		return
+	}
+	prevStatus := c.updateState.Status
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	c.updateCancel = cancel
+	if !silent {
+		c.updateState.Status = updater.StatusChecking
+		c.updateState.Error = ""
+		c.notice = ""
+	}
+	c.mu.Unlock()
+
+	if !silent {
+		c.emitSnapshot()
+	}
+
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		defer cancel()
+
+		rel, hasUpdate, err := c.updater.Check(ctx)
+
+		c.mu.Lock()
+		c.updateCancel = nil
+		if c.closed {
+			c.mu.Unlock()
+			return
+		}
+		if err != nil {
+			if silent {
+				c.updateState.Status = prevStatus
+			} else {
+				c.updateState.Status = updater.StatusError
+				c.updateState.Error = err.Error()
+			}
+			c.mu.Unlock()
+			if !silent {
+				c.emitSnapshot()
+			}
+			return
+		}
+
+		c.updateState.Latest = rel
+		c.updateState.CheckedAt = time.Now()
+		c.updateState.Error = ""
+		c.updateState.Progress = 0
+		c.updateState.DownloadedBytes = 0
+		if rel != nil {
+			c.updateState.TotalBytes = rel.AssetSize
+		}
+		if hasUpdate {
+			c.updateState.Status = updater.StatusAvailable
+		} else {
+			c.updateState.Status = updater.StatusUpToDate
+		}
+		c.mu.Unlock()
+		c.emitSnapshot()
+	}()
+}
+
+// InstallUpdate downloads, verifies, and installs the discovered release, then requests app quit so
+// the detached updater helper can swap the .app bundle and relaunch.
+func (c *Controller) InstallUpdate() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return errors.New("core: controller is closed")
+	}
+	if c.updater == nil || c.updateState.Latest == nil {
+		c.mu.Unlock()
+		return errors.New("updater: no release available to install")
+	}
+	if c.updateState.Status == updater.StatusDownloading || c.updateState.Status == updater.StatusInstalling {
+		c.mu.Unlock()
+		return nil
+	}
+	rel := *c.updateState.Latest
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	c.updateCancel = cancel
+	c.updateState.Status = updater.StatusDownloading
+	c.updateState.Progress = 0
+	c.updateState.DownloadedBytes = 0
+	c.updateState.TotalBytes = rel.AssetSize
+	c.updateState.Error = ""
+	c.lastUpdateProgressEmit = time.Time{}
+	c.notice = ""
+	c.mu.Unlock()
+
+	c.emitSnapshot()
+
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		defer cancel()
+
+		err := c.updater.Install(ctx, rel, func(downloaded, total int64) {
+			now := time.Now()
+			var prog float64
+			if total > 0 {
+				prog = float64(downloaded) / float64(total)
+				if prog > 1 {
+					prog = 1
+				}
+			}
+			c.mu.Lock()
+			if c.closed {
+				c.mu.Unlock()
+				return
+			}
+			c.updateState.DownloadedBytes = downloaded
+			if total > 0 {
+				c.updateState.TotalBytes = total
+			}
+			c.updateState.Progress = prog
+			shouldEmit := c.lastUpdateProgressEmit.IsZero() || now.Sub(c.lastUpdateProgressEmit) >= 100*time.Millisecond || (total > 0 && downloaded >= total)
+			if shouldEmit {
+				c.lastUpdateProgressEmit = now
+			}
+			c.mu.Unlock()
+			if shouldEmit {
+				c.emitSnapshot()
+			}
+		})
+
+		c.mu.Lock()
+		c.updateCancel = nil
+		if c.closed {
+			c.mu.Unlock()
+			return
+		}
+		if err != nil {
+			c.updateState.Status = updater.StatusError
+			c.updateState.Error = err.Error()
+			c.notice = err.Error()
+			c.mu.Unlock()
+			c.emitSnapshot()
+			return
+		}
+		c.updateState.Status = updater.StatusInstalling
+		c.updateState.Progress = 1
+		quitHook := c.onRequestQuit
+		c.mu.Unlock()
+
+		c.emitSnapshot()
+		if quitHook != nil {
+			quitHook()
+		}
+	}()
+	return nil
+}
+
+// OpenReleasePage opens the latest release page (or repository releases page) in the browser.
+func (c *Controller) OpenReleasePage() error {
+	c.mu.Lock()
+	target := "https://github.com/" + updater.DefaultRepo + "/releases"
+	if c.updateState.Latest != nil && c.updateState.Latest.HTMLURL != "" {
+		target = c.updateState.Latest.HTMLURL
+	}
+	openFn := c.openURL
+	c.mu.Unlock()
+
+	if openFn == nil {
+		return errors.New("updater: open URL handler unavailable")
+	}
+	if err := openFn(target); err != nil {
+		c.setNotice(err.Error())
+		return err
+	}
+	return nil
 }
 
 // ResetAllSettings resets all configuration, audio preferences, key bindings, and saved remote to defaults.
