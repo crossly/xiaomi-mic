@@ -1,7 +1,7 @@
 GOTOOLCHAIN ?= auto
 GO := GOTOOLCHAIN=$(GOTOOLCHAIN) go
 
-VERSION ?= 0.1.1
+VERSION ?= 0.1.2
 BUILD_NUMBER ?= 1
 APP_VERSION := $(patsubst v%,%,$(VERSION))
 LDFLAGS := -s -w -X main.appVersion=$(APP_VERSION)
