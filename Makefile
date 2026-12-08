@@ -14,7 +14,7 @@ MACOS_DIR := $(APP_BUNDLE)/Contents/MacOS
 RESOURCES_DIR := $(APP_BUNDLE)/Contents/Resources
 BINARY := $(DIST_DIR)/xiaomi-mic
 
-.PHONY: test build run icon bundle release clean
+.PHONY: test build run icon bundle release install-driver clean
 
 icon:
 	@TMP_ICONSET=$$(mktemp -d /tmp/XiaomiMic.XXXXXX).iconset; \
@@ -79,6 +79,9 @@ bundle:
 
 release:
 	./scripts/package-release.sh "$(VERSION)" dist/release
+
+install-driver:
+	./scripts/install-virtual-audio.sh
 
 clean:
 	rm -rf $(DIST_DIR)

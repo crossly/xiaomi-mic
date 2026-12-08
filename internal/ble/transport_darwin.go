@@ -45,11 +45,12 @@ func lookupTransport(h uintptr) *DarwinTransport {
 
 // DarwinTransport implements Transport using macOS CoreBluetooth via Objective-C CGO.
 type DarwinTransport struct {
-	mu     sync.RWMutex
-	cb     TransportCallbacks
-	handle uintptr
-	bridge unsafe.Pointer
-	closed bool
+	mu       sync.RWMutex
+	cb       TransportCallbacks
+	handle   uintptr
+	bridge   unsafe.Pointer
+	closed   bool
+	inflight sync.WaitGroup
 }
 
 // NewDarwinTransport creates a CoreBluetooth-backed Transport.
@@ -106,32 +107,43 @@ func (t *DarwinTransport) Close() error {
 	if h != 0 {
 		unregisterTransport(h)
 	}
+	t.inflight.Wait()
 	if bridge != nil {
 		C.ble_bridge_destroy(bridge)
 	}
 	return nil
 }
 
-func (t *DarwinTransport) bridgePtr() unsafe.Pointer {
+func (t *DarwinTransport) acquireBridge() (unsafe.Pointer, func()) {
 	t.mu.RLock()
 	p := t.bridge
+	if p == nil || t.closed {
+		t.mu.RUnlock()
+		return nil, nil
+	}
+	t.inflight.Add(1)
 	t.mu.RUnlock()
-	return p
+	return p, t.inflight.Done
 }
 
 func (t *DarwinTransport) PowerState() BluetoothPowerState {
-	p := t.bridgePtr()
+	p, release := t.acquireBridge()
 	if p == nil {
 		return PowerUnknown
 	}
+	defer release()
 	return mapPowerState(int(C.ble_bridge_power_state(p)))
 }
 
 func (t *DarwinTransport) RetrievePeripherals(ids []string) []PeripheralInfo {
-	p := t.bridgePtr()
-	if p == nil || len(ids) == 0 {
+	if len(ids) == 0 {
 		return nil
 	}
+	p, release := t.acquireBridge()
+	if p == nil {
+		return nil
+	}
+	defer release()
 	cPtr, cArr, count := allocCStringArray(ids)
 	defer freeCStringArray(cArr)
 	list := C.ble_bridge_retrieve_peripherals(p, cPtr, count)
@@ -140,10 +152,14 @@ func (t *DarwinTransport) RetrievePeripherals(ids []string) []PeripheralInfo {
 }
 
 func (t *DarwinTransport) RetrieveConnectedWithService(serviceUUID string) []PeripheralInfo {
-	p := t.bridgePtr()
-	if p == nil || serviceUUID == "" {
+	if serviceUUID == "" {
 		return nil
 	}
+	p, release := t.acquireBridge()
+	if p == nil {
+		return nil
+	}
+	defer release()
 	cSvc := C.CString(serviceUUID)
 	defer C.free(unsafe.Pointer(cSvc))
 	list := C.ble_bridge_retrieve_connected(p, cSvc)
@@ -152,10 +168,11 @@ func (t *DarwinTransport) RetrieveConnectedWithService(serviceUUID string) []Per
 }
 
 func (t *DarwinTransport) StartScan(serviceUUIDs []string, allowDuplicates bool) error {
-	p := t.bridgePtr()
+	p, release := t.acquireBridge()
 	if p == nil {
 		return errors.New("ble: transport not started")
 	}
+	defer release()
 	cPtr, cArr, count := allocCStringArray(serviceUUIDs)
 	defer freeCStringArray(cArr)
 	allow := C.int(0)
@@ -167,19 +184,21 @@ func (t *DarwinTransport) StartScan(serviceUUIDs []string, allowDuplicates bool)
 }
 
 func (t *DarwinTransport) StopScan() error {
-	p := t.bridgePtr()
+	p, release := t.acquireBridge()
 	if p == nil {
 		return nil
 	}
+	defer release()
 	C.ble_bridge_stop_scan(p)
 	return nil
 }
 
 func (t *DarwinTransport) Connect(peripheralID string) error {
-	p := t.bridgePtr()
+	p, release := t.acquireBridge()
 	if p == nil {
 		return errors.New("ble: transport not started")
 	}
+	defer release()
 	cID := C.CString(peripheralID)
 	defer C.free(unsafe.Pointer(cID))
 	if C.ble_bridge_connect(p, cID) != 0 {
@@ -189,10 +208,11 @@ func (t *DarwinTransport) Connect(peripheralID string) error {
 }
 
 func (t *DarwinTransport) Disconnect(peripheralID string) error {
-	p := t.bridgePtr()
+	p, release := t.acquireBridge()
 	if p == nil {
 		return nil
 	}
+	defer release()
 	cID := C.CString(peripheralID)
 	defer C.free(unsafe.Pointer(cID))
 	if C.ble_bridge_disconnect(p, cID) != 0 {
@@ -202,10 +222,11 @@ func (t *DarwinTransport) Disconnect(peripheralID string) error {
 }
 
 func (t *DarwinTransport) DiscoverServices(peripheralID string, serviceUUIDs []string) error {
-	p := t.bridgePtr()
+	p, release := t.acquireBridge()
 	if p == nil {
 		return errors.New("ble: transport not started")
 	}
+	defer release()
 	cID := C.CString(peripheralID)
 	defer C.free(unsafe.Pointer(cID))
 	cPtr, cArr, count := allocCStringArray(serviceUUIDs)
@@ -217,10 +238,11 @@ func (t *DarwinTransport) DiscoverServices(peripheralID string, serviceUUIDs []s
 }
 
 func (t *DarwinTransport) DiscoverCharacteristics(peripheralID string, serviceUUID string, charUUIDs []string) error {
-	p := t.bridgePtr()
+	p, release := t.acquireBridge()
 	if p == nil {
 		return errors.New("ble: transport not started")
 	}
+	defer release()
 	cID := C.CString(peripheralID)
 	cSvc := C.CString(serviceUUID)
 	defer C.free(unsafe.Pointer(cID))
@@ -234,10 +256,11 @@ func (t *DarwinTransport) DiscoverCharacteristics(peripheralID string, serviceUU
 }
 
 func (t *DarwinTransport) SetNotify(peripheralID string, serviceUUID string, charUUID string, enabled bool) error {
-	p := t.bridgePtr()
+	p, release := t.acquireBridge()
 	if p == nil {
 		return errors.New("ble: transport not started")
 	}
+	defer release()
 	cID := C.CString(peripheralID)
 	cSvc := C.CString(serviceUUID)
 	cChar := C.CString(charUUID)
@@ -255,10 +278,11 @@ func (t *DarwinTransport) SetNotify(peripheralID string, serviceUUID string, cha
 }
 
 func (t *DarwinTransport) ReadCharacteristic(peripheralID string, serviceUUID string, charUUID string) error {
-	p := t.bridgePtr()
+	p, release := t.acquireBridge()
 	if p == nil {
 		return errors.New("ble: transport not started")
 	}
+	defer release()
 	cID := C.CString(peripheralID)
 	cSvc := C.CString(serviceUUID)
 	cChar := C.CString(charUUID)
@@ -272,10 +296,11 @@ func (t *DarwinTransport) ReadCharacteristic(peripheralID string, serviceUUID st
 }
 
 func (t *DarwinTransport) WriteCharacteristic(peripheralID string, serviceUUID string, charUUID string, data []byte) error {
-	p := t.bridgePtr()
+	p, release := t.acquireBridge()
 	if p == nil {
 		return errors.New("ble: transport not started")
 	}
+	defer release()
 	cID := C.CString(peripheralID)
 	cSvc := C.CString(serviceUUID)
 	cChar := C.CString(charUUID)

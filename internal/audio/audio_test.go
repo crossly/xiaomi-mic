@@ -260,6 +260,13 @@ func TestBridgeVoiceDrainForceStopAndTestTone(t *testing.T) {
 	})
 	defer bridge.Close()
 
+	if err := bridge.SelectDevice("spk"); err != nil {
+		t.Fatalf("SelectDevice(spk) failed: %v", err)
+	}
+	if unityCalled != 0 || eng.selectedID != 1 || eng.selectedVirt {
+		t.Fatalf("expected non-virtual device to skip EnsureUnityVolume: unity=%d engID=%d virt=%v", unityCalled, eng.selectedID, eng.selectedVirt)
+	}
+
 	if err := bridge.SelectDevice("bh2"); err != nil {
 		t.Fatalf("SelectDevice failed: %v", err)
 	}

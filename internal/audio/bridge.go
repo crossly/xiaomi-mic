@@ -119,7 +119,8 @@ func (b *Bridge) ListDevices() ([]DeviceInfo, error) {
 	return b.listDevices()
 }
 
-// SelectDevice binds audio output to the CoreAudio device matching uid and enforces unity hardware volume.
+// SelectDevice binds audio output to the CoreAudio device matching uid and enforces
+// unity hardware volume when the target is a virtual audio device.
 func (b *Bridge) SelectDevice(uid string) error {
 	if uid == "" {
 		return errEmptyDeviceUID
@@ -142,7 +143,9 @@ func (b *Bridge) SelectDevice(uid string) error {
 		return fmt.Errorf("%w: %s", errDeviceNotFound, uid)
 	}
 
-	_ = b.ensureUnityVolume(found.ID)
+	if found.IsVirtual {
+		_ = b.ensureUnityVolume(found.ID)
+	}
 
 	b.mu.Lock()
 	if b.closed {

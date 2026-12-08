@@ -223,6 +223,8 @@ type Controller struct {
 	closed                 bool
 	cfg                    config.Config
 	cfgSnap                config.Config
+	cfgLoadFailed          bool
+	cfgDirty               bool
 	remote                 ble.DeviceState
 	audioDevices           []audio.DeviceInfo
 	selectedAudioUID       string
@@ -254,11 +256,12 @@ type Controller struct {
 	levelSubs     map[uint64]func(audio.LevelSnapshot)
 	levelSubsSnap atomic.Pointer[[]func(audio.LevelSnapshot)]
 
-	actionCh  chan config.ButtonBinding
-	permReqCh chan struct{}
-	hidMapCh  chan struct{}
-	stopCh    chan struct{}
-	wg        sync.WaitGroup
+	actionCh   chan config.ButtonBinding
+	voiceTapCh chan string
+	permReqCh  chan struct{}
+	hidMapCh   chan struct{}
+	stopCh     chan struct{}
+	wg         sync.WaitGroup
 }
 
 // NewController creates a Controller backed by real macOS subsystems.
@@ -280,9 +283,12 @@ func NewControllerWithDeps(cfgPath string, deps Deps) *Controller {
 	}
 
 	cfg := config.DefaultConfig()
+	cfgLoadFailed := false
 	if cfgPath != "" {
 		if loaded, err := config.LoadFrom(cfgPath); err == nil {
 			cfg = loaded
+		} else {
+			cfgLoadFailed = true
 		}
 	}
 
@@ -360,12 +366,14 @@ func NewControllerWithDeps(cfgPath string, deps Deps) *Controller {
 		openBluetoothSettings: openBTSettingsFn,
 		cfg:              cfg,
 		cfgSnap:          cloneConfig(cfg),
+		cfgLoadFailed:    cfgLoadFailed,
 		remote:           bleMgr.State().Clone(),
 		hidStatus:        hidMon.Status(),
 		startupState:     startup.StateNotRegistered,
 		subs:             make(map[uint64]func(Snapshot)),
 		levelSubs:        make(map[uint64]func(audio.LevelSnapshot)),
 		actionCh:         make(chan config.ButtonBinding, 32),
+		voiceTapCh:       make(chan string, 16),
 		permReqCh:        make(chan struct{}, 1),
 		hidMapCh:         make(chan struct{}, 1),
 		stopCh:           make(chan struct{}),
@@ -415,13 +423,17 @@ func (c *Controller) Start() error {
 	c.mu.Unlock()
 
 	cfg := config.DefaultConfig()
+	cfgLoadFailed := false
 	if cfgPath != "" {
 		loaded, err := config.LoadFrom(cfgPath)
 		if err != nil {
 			c.logger.Printf("config load warning: %v", err)
+			cfgLoadFailed = true
 		}
 		cfg = loaded
 	}
+	origLaunchAtLogin := cfg.LaunchAtLogin
+	origSelectedAudioUID := cfg.SelectedAudioDeviceUID
 
 	permSnap := c.perms.Probe()
 	stState := c.startup.Status()
@@ -453,6 +465,10 @@ func (c *Controller) Start() error {
 	c.mu.Lock()
 	c.cfg = cfg
 	c.cfgSnap = cloneConfig(cfg)
+	c.cfgLoadFailed = cfgLoadFailed
+	if !cfgLoadFailed && (cfg.LaunchAtLogin != origLaunchAtLogin || cfg.SelectedAudioDeviceUID != origSelectedAudioUID) {
+		c.cfgDirty = true
+	}
 	c.permSnap = permSnap
 	c.startupState = stState
 	c.setAudioDevicesLocked(devices)
@@ -479,8 +495,9 @@ func (c *Controller) Start() error {
 	}
 	c.ble.SetAutoReconnect(cfg.AutoReconnect)
 
-	c.wg.Add(3)
+	c.wg.Add(4)
 	go c.actionWorker()
+	go c.voiceTapWorker()
 	go c.permWorker()
 	go c.hidMapWorker()
 
@@ -526,6 +543,8 @@ func (c *Controller) Close() error {
 	c.guideGen++
 	cfgSnapshot := cloneConfig(c.cfg)
 	cfgPath := c.cfgPath
+	shouldSave := cfgPath != "" && !c.cfgLoadFailed && c.cfgDirty
+	c.cfgDirty = false
 	c.mu.Unlock()
 
 	if guideCancel != nil {
@@ -534,7 +553,7 @@ func (c *Controller) Close() error {
 	close(c.stopCh)
 
 	var saveErr error
-	if cfgPath != "" {
+	if shouldSave {
 		saveErr = config.SaveTo(cfgPath, cfgSnapshot)
 	}
 
@@ -1374,9 +1393,7 @@ func (c *Controller) handleVoiceStart(gen uint64) {
 		_ = c.input.SendModifierState(prevCode, prevFlag, false)
 	}
 	if sendTap {
-		if err := c.input.SendModifierTap(input.KeyCodeFn, input.ModFn); err != nil {
-			c.logger.Printf("voice fn tap start warning: %v", err)
-		}
+		c.enqueueVoiceFnTap("start")
 	} else if holdNew {
 		if err := c.input.SendModifierState(newCode, newFlag, true); err != nil {
 			c.logger.Printf("voice modifier down warning: %v", err)
@@ -1428,9 +1445,7 @@ func (c *Controller) finishVoiceTrigger(gen uint64) {
 	c.mu.Unlock()
 
 	if sendTap {
-		if err := c.input.SendModifierTap(input.KeyCodeFn, input.ModFn); err != nil {
-			c.logger.Printf("voice fn tap stop warning: %v", err)
-		}
+		c.enqueueVoiceFnTap("stop")
 	} else if releaseMod {
 		if err := c.input.SendModifierState(modCode, modFlag, false); err != nil {
 			c.logger.Printf("voice modifier up warning: %v", err)
@@ -1526,6 +1541,47 @@ func (c *Controller) actionWorker() {
 				c.logger.Printf("execute binding %s failed: %v", binding.Action, err)
 			}
 		}
+	}
+}
+
+func (c *Controller) voiceTapWorker() {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case phase := <-c.voiceTapCh:
+			c.mu.Lock()
+			closed := c.closed
+			c.mu.Unlock()
+			if closed {
+				return
+			}
+			if err := c.input.SendModifierTap(input.KeyCodeFn, input.ModFn); err != nil {
+				c.logger.Printf("voice fn tap %s warning: %v", phase, err)
+			}
+		}
+	}
+}
+
+func (c *Controller) enqueueVoiceFnTap(phase string) {
+	c.mu.Lock()
+	started := c.started
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return
+	}
+	if !started {
+		if err := c.input.SendModifierTap(input.KeyCodeFn, input.ModFn); err != nil {
+			c.logger.Printf("voice fn tap %s warning: %v", phase, err)
+		}
+		return
+	}
+	select {
+	case c.voiceTapCh <- phase:
+	default:
+		c.logger.Printf("voice fn tap queue full, dropping %s tap", phase)
 	}
 }
 
@@ -1625,9 +1681,29 @@ func (c *Controller) saveConfigLocked() {
 	if c.cfgPath == "" {
 		return
 	}
-	if err := config.SaveTo(c.cfgPath, c.cfg); err != nil {
-		c.logger.Printf("save config failed: %v", err)
+	if c.cfgLoadFailed {
+		if err := backupCorruptConfig(c.cfgPath); err != nil {
+			c.logger.Printf("backup corrupt config warning: %v", err)
+		}
 	}
+	if err := config.SaveTo(c.cfgPath, c.cfg); err != nil {
+		c.cfgDirty = true
+		c.logger.Printf("save config failed: %v", err)
+		return
+	}
+	c.cfgLoadFailed = false
+	c.cfgDirty = false
+}
+
+func backupCorruptConfig(cfgPath string) error {
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return os.WriteFile(cfgPath+".corrupt.bak", data, 0o600)
 }
 
 func pickAudioDeviceUID(preferredUID string, devices []audio.DeviceInfo) string {

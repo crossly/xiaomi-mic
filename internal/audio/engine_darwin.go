@@ -16,7 +16,7 @@ import (
 )
 
 type darwinOutputEngine struct {
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	ptr    unsafe.Pointer
 	closed bool
 }
@@ -34,12 +34,16 @@ func (e *darwinOutputEngine) SelectDevice(deviceID uint32, isVirtual bool) error
 		return errors.New("audio: output engine closed")
 	}
 	var errCStr *C.char
+	defer func() {
+		if errCStr != nil {
+			C.audio_engine_free_err(errCStr)
+		}
+	}()
 	virt := C.int(0)
 	if isVirtual {
 		virt = 1
 	}
 	if C.audio_engine_select_device(e.ptr, C.uint32_t(deviceID), virt, &errCStr) != 0 {
-		defer C.audio_engine_free_err(errCStr)
 		if errCStr != nil {
 			return errors.New(C.GoString(errCStr))
 		}
@@ -55,12 +59,16 @@ func (e *darwinOutputEngine) SetMonitorEnabled(enabled bool) error {
 		return errors.New("audio: output engine closed")
 	}
 	var errCStr *C.char
+	defer func() {
+		if errCStr != nil {
+			C.audio_engine_free_err(errCStr)
+		}
+	}()
 	en := C.int(0)
 	if enabled {
 		en = 1
 	}
 	if C.audio_engine_set_monitor(e.ptr, en, &errCStr) != 0 {
-		defer C.audio_engine_free_err(errCStr)
 		if errCStr != nil {
 			return errors.New(C.GoString(errCStr))
 		}
@@ -73,48 +81,41 @@ func (e *darwinOutputEngine) Enqueue(samples []float32) int {
 	if len(samples) == 0 {
 		return 0
 	}
-	e.mu.Lock()
-	ptr := e.ptr
-	closed := e.closed
-	e.mu.Unlock()
-	if closed || ptr == nil {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.ptr == nil {
 		return 0
 	}
-	return int(C.audio_engine_enqueue(ptr, (*C.float)(unsafe.Pointer(&samples[0])), C.int(len(samples))))
+	return int(C.audio_engine_enqueue(e.ptr, (*C.float)(unsafe.Pointer(&samples[0])), C.int(len(samples))))
 }
 
 func (e *darwinOutputEngine) Flush() {
-	e.mu.Lock()
-	ptr := e.ptr
-	closed := e.closed
-	e.mu.Unlock()
-	if closed || ptr == nil {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.ptr == nil {
 		return
 	}
-	C.audio_engine_flush(ptr)
+	C.audio_engine_flush(e.ptr)
 }
 
 func (e *darwinOutputEngine) Queued() int {
-	e.mu.Lock()
-	ptr := e.ptr
-	closed := e.closed
-	e.mu.Unlock()
-	if closed || ptr == nil {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.ptr == nil {
 		return 0
 	}
-	return int(C.audio_engine_queued(ptr))
+	return int(C.audio_engine_queued(e.ptr))
 }
 
 func (e *darwinOutputEngine) Close() error {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.closed {
-		e.mu.Unlock()
 		return nil
 	}
 	e.closed = true
 	ptr := e.ptr
 	e.ptr = nil
-	e.mu.Unlock()
 
 	if ptr != nil {
 		C.audio_engine_destroy(ptr)

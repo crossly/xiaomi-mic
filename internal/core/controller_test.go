@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -471,7 +472,22 @@ type mockInjector struct {
 	executed []config.ButtonBinding
 	modCalls []modStateCall
 	tapCalls []modTapCall
+	tapDelay time.Duration
+	eventsMu *sync.Mutex
 	events   *[]string
+}
+
+func (i *mockInjector) appendEvent(ev string) {
+	if i.events == nil {
+		return
+	}
+	if i.eventsMu != nil {
+		i.eventsMu.Lock()
+		*i.events = append(*i.events, ev)
+		i.eventsMu.Unlock()
+		return
+	}
+	*i.events = append(*i.events, ev)
 }
 
 func (i *mockInjector) Execute(binding config.ButtonBinding) error {
@@ -484,24 +500,26 @@ func (i *mockInjector) Execute(binding config.ButtonBinding) error {
 func (i *mockInjector) SendModifierState(keyCode uint16, flag uint64, down bool) error {
 	i.mu.Lock()
 	i.modCalls = append(i.modCalls, modStateCall{keyCode: keyCode, flag: flag, down: down})
-	if i.events != nil {
-		if down {
-			*i.events = append(*i.events, "mod:down")
-		} else {
-			*i.events = append(*i.events, "mod:up")
-		}
-	}
 	i.mu.Unlock()
+	if down {
+		i.appendEvent("mod:down")
+	} else {
+		i.appendEvent("mod:up")
+	}
 	return nil
 }
 
 func (i *mockInjector) SendModifierTap(keyCode uint16, flag uint64) error {
 	i.mu.Lock()
-	i.tapCalls = append(i.tapCalls, modTapCall{keyCode: keyCode, flag: flag})
-	if i.events != nil {
-		*i.events = append(*i.events, "mod:tap")
-	}
+	delay := i.tapDelay
 	i.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	i.mu.Lock()
+	i.tapCalls = append(i.tapCalls, modTapCall{keyCode: keyCode, flag: flag})
+	i.mu.Unlock()
+	i.appendEvent("mod:tap")
 	return nil
 }
 
@@ -651,7 +669,7 @@ func TestControllerVoiceStreamingAndTriggerModes(t *testing.T) {
 	audioMock := newMockAudio(nil)
 	audioMock.drainDelay = 20 * time.Millisecond
 	hidMock := newMockHID()
-	injMock := &mockInjector{events: &audioMock.events}
+	injMock := &mockInjector{eventsMu: &audioMock.mu, events: &audioMock.events}
 	permsMock := &mockPerms{}
 	startupMock := &mockStartup{state: startup.StateNotRegistered}
 
@@ -1144,6 +1162,111 @@ func TestCloseDoesNotDeadlockWhileGuideNeedsMainThread(t *testing.T) {
 
 	if _, err := config.LoadFrom(cfgPath); err != nil {
 		t.Fatalf("LoadFrom after Close: %v", err)
+	}
+}
+
+func TestControllerFnTapModeDoesNotBlockBLECallback(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	bleMock := newMockBLE()
+	audioMock := newMockAudio(nil)
+	hidMock := newMockHID()
+	injMock := &mockInjector{tapDelay: 60 * time.Millisecond}
+	permsMock := &mockPerms{}
+
+	ctrl := NewControllerWithDeps(cfgPath, Deps{
+		BLE:         bleMock,
+		Audio:       audioMock,
+		HID:         hidMock,
+		Input:       injMock,
+		Permissions: permsMock,
+		Startup:     &mockStartup{state: startup.StateNotRegistered},
+	})
+	if err := ctrl.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = ctrl.Close() }()
+
+	if err := ctrl.SetVoiceKeyMode(config.VoiceKeyFn); err != nil {
+		t.Fatalf("SetVoiceKeyMode: %v", err)
+	}
+	if err := ctrl.SetVoiceFnTapMode(true); err != nil {
+		t.Fatalf("SetVoiceFnTapMode: %v", err)
+	}
+
+	start := time.Now()
+	bleMock.emitVoiceStart(1)
+	if elapsed := time.Since(start); elapsed >= 30*time.Millisecond {
+		t.Fatalf("emitVoiceStart blocked for %v while SendModifierTap slept; want async dispatch", elapsed)
+	}
+
+	bleMock.emitVoiceStop(1, atvv.StopReasonRemoteTimeout)
+	waitUntil(t, time.Second, func() bool {
+		injMock.mu.Lock()
+		defer injMock.mu.Unlock()
+		return len(injMock.tapCalls) == 2
+	})
+}
+
+func TestControllerCorruptConfigPreservedOnCloseAndBackedUpOnSave(t *testing.T) {
+	corruptData := []byte("{invalid json\n")
+
+	// 1. Corrupt config without user mutations must NOT be overwritten on Close().
+	cfgPath1 := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath1, corruptData, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	ctrl1 := NewControllerWithDeps(cfgPath1, coreDepsWithMocks(
+		newMockBLE(),
+		newMockAudio([]audio.DeviceInfo{{ID: 1, UID: "bh2", Name: "BlackHole 2ch", OutputChannels: 2, InputChannels: 2, IsVirtual: true, IsRecommended: true}}),
+		newMockHID(),
+		&mockPerms{},
+	))
+	if err := ctrl1.Start(); err != nil {
+		t.Fatalf("Start(ctrl1): %v", err)
+	}
+	if err := ctrl1.Close(); err != nil {
+		t.Fatalf("Close(ctrl1): %v", err)
+	}
+	got1, err := os.ReadFile(cfgPath1)
+	if err != nil {
+		t.Fatalf("ReadFile(cfgPath1): %v", err)
+	}
+	if string(got1) != string(corruptData) {
+		t.Fatalf("corrupt config was overwritten on Close(): got %q, want %q", string(got1), string(corruptData))
+	}
+
+	// 2. Explicit user mutation backs up the corrupt file to .corrupt.bak before saving.
+	cfgPath2 := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath2, corruptData, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	ctrl2 := NewControllerWithDeps(cfgPath2, coreDepsWithMocks(
+		newMockBLE(),
+		newMockAudio(nil),
+		newMockHID(),
+		&mockPerms{},
+	))
+	if err := ctrl2.Start(); err != nil {
+		t.Fatalf("Start(ctrl2): %v", err)
+	}
+	ctrl2.SetVolumePercent(180)
+	if err := ctrl2.Close(); err != nil {
+		t.Fatalf("Close(ctrl2): %v", err)
+	}
+
+	bakData, err := os.ReadFile(cfgPath2 + ".corrupt.bak")
+	if err != nil {
+		t.Fatalf("ReadFile(.corrupt.bak): %v", err)
+	}
+	if string(bakData) != string(corruptData) {
+		t.Fatalf("backup content = %q, want %q", string(bakData), string(corruptData))
+	}
+	loaded, err := config.LoadFrom(cfgPath2)
+	if err != nil {
+		t.Fatalf("LoadFrom(cfgPath2): %v", err)
+	}
+	if loaded.OutputVolumePercent != 180 {
+		t.Fatalf("OutputVolumePercent = %d, want 180", loaded.OutputVolumePercent)
 	}
 }
 

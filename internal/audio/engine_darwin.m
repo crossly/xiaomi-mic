@@ -367,18 +367,19 @@ static void setErrOut(char **errOut, NSString *msg) {
     [self.stateLock unlock];
 }
 
-- (void)syncMonitorLocked:(char **)errOut {
+- (BOOL)syncMonitorLocked:(char **)errOut {
     uint32_t defID = audio_default_output_device_id();
     BOOL shouldRun = self.primaryRunning && self.monitorEnabled && self.primaryIsVirtual && (self.primaryDeviceID != defID);
     if (!shouldRun) {
         if (self.monitorRunning) {
             [self stopMonitorLocked];
         }
-        return;
+        return YES;
     }
     if (!self.monitorRunning) {
-        [self startEngineForRing:&_monitorRing deviceID:0 isMonitor:YES errOut:errOut];
+        return [self startEngineForRing:&_monitorRing deviceID:0 isMonitor:YES errOut:errOut];
     }
+    return YES;
 }
 
 - (int)selectDevice:(uint32_t)deviceID isVirtual:(BOOL)isVirtual errOut:(char **)errOut {
@@ -402,7 +403,7 @@ static void setErrOut(char **errOut, NSString *msg) {
     self.primaryIsVirtual = isVirtual;
     BOOL ok = [self startEngineForRing:&_primaryRing deviceID:deviceID isMonitor:NO errOut:errOut];
     if (ok) {
-        [self syncMonitorLocked:NULL];
+        (void)[self syncMonitorLocked:NULL];
     } else {
         self.primaryDeviceID = 0;
         self.primaryIsVirtual = NO;
@@ -419,9 +420,9 @@ static void setErrOut(char **errOut, NSString *msg) {
         return -1;
     }
     self.monitorEnabled = enabled;
-    [self syncMonitorLocked:errOut];
+    BOOL ok = [self syncMonitorLocked:errOut];
     [self.stateLock unlock];
-    return 0;
+    return ok ? 0 : -1;
 }
 
 - (int)enqueueSamples:(const float *)samples count:(int)count {
