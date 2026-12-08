@@ -9,7 +9,7 @@ import (
 	appUI "xiaomi-mic/internal/ui"
 )
 
-var appVersion = "0.1.0"
+var appVersion = "0.1.1"
 
 func main() {
 	mygo.App.SetName("XiaomiMic")
