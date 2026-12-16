@@ -27,7 +27,7 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 CFLAGS=(
 	-bundle
-	-O2
+	-O3
 	-fvisibility=hidden
 	-Wno-deprecated-declarations
 	-mmacosx-version-min="${MIN_MACOS}"

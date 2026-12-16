@@ -3,8 +3,6 @@ package i18n
 import (
 	"fmt"
 	"os"
-	"os/exec"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -100,12 +98,8 @@ func computeSystemLang() Lang {
 		}
 	}
 
-	if runtime.GOOS == "darwin" {
-		if out, err := exec.Command("defaults", "read", "-g", "AppleLanguages").Output(); err == nil {
-			if lang, ok := parseAppleLanguages(string(out)); ok {
-				return lang
-			}
-		}
+	if lang, ok := detectDarwinPreferredLang(); ok {
+		return lang
 	}
 
 	return LangEn

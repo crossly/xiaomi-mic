@@ -45,8 +45,7 @@ func BenchmarkFrameAccumDecodeSmoothZeroAlloc(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		for _, c := range chunks {
 			acc.PushInto(c, func(f []byte) {
-				pcmBuf = dec.DecodeInto(pcmBuf, f)
-				SmoothPCMInPlace(pcmBuf)
+				pcmBuf = dec.DecodeAndSmoothInto(pcmBuf, f)
 			})
 		}
 	}

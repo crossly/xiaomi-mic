@@ -6,11 +6,13 @@ package audio
 #cgo CFLAGS: -fobjc-arc
 #cgo LDFLAGS: -framework CoreAudio -framework AudioToolbox -framework CoreFoundation
 #include "devices_darwin.h"
+#include <stdlib.h>
 */
 import "C"
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -74,6 +76,60 @@ func EnsureUnityVolume(deviceID uint32) error {
 // DefaultOutputDeviceID returns the current macOS system default output AudioDeviceID (read-only).
 func DefaultOutputDeviceID() uint32 {
 	return uint32(C.audio_default_output_device_id())
+}
+
+// DefaultSystemAudioDevices records macOS system default input/output/system-output device UIDs
+// so installing a virtual HAL driver never hijacks the user's system audio routing.
+type DefaultSystemAudioDevices struct {
+	InputUID        string
+	OutputUID       string
+	SystemOutputUID string
+}
+
+func defaultDeviceUIDForKind(kind C.int) string {
+	cStr := C.audio_default_device_uid(kind)
+	if cStr == nil {
+		return ""
+	}
+	defer C.free(unsafe.Pointer(cStr))
+	return C.GoString(cStr)
+}
+
+func setDefaultDeviceUIDForKind(kind C.int, uid string) error {
+	if uid == "" {
+		return nil
+	}
+	cStr := C.CString(uid)
+	defer C.free(unsafe.Pointer(cStr))
+	if st := C.audio_set_default_device_by_uid(kind, cStr); st != 0 {
+		return fmt.Errorf("audio: restore default device kind=%d uid=%s failed (OSStatus %d)", int(kind), uid, int(st))
+	}
+	return nil
+}
+
+// GetDefaultSystemAudioDevices snapshots the current macOS system default input, output,
+// and system-alert output device UIDs without modifying them.
+func GetDefaultSystemAudioDevices() DefaultSystemAudioDevices {
+	return DefaultSystemAudioDevices{
+		InputUID:        defaultDeviceUIDForKind(0),
+		OutputUID:       defaultDeviceUIDForKind(1),
+		SystemOutputUID: defaultDeviceUIDForKind(2),
+	}
+}
+
+// RestoreSystemAudioDefaultsIfHijacked restores any macOS system default audio route
+// (input, output, or system output) that shifted away from prev after coreaudiod reload.
+func RestoreSystemAudioDefaultsIfHijacked(prev DefaultSystemAudioDevices, driverUID string) {
+	cur := GetDefaultSystemAudioDevices()
+	if prev.InputUID != "" && !strings.EqualFold(prev.InputUID, driverUID) && !strings.EqualFold(cur.InputUID, prev.InputUID) {
+		_ = setDefaultDeviceUIDForKind(0, prev.InputUID)
+	}
+	if prev.OutputUID != "" && !strings.EqualFold(prev.OutputUID, driverUID) && !strings.EqualFold(cur.OutputUID, prev.OutputUID) {
+		_ = setDefaultDeviceUIDForKind(1, prev.OutputUID)
+	}
+	if prev.SystemOutputUID != "" && !strings.EqualFold(prev.SystemOutputUID, driverUID) && !strings.EqualFold(cur.SystemOutputUID, prev.SystemOutputUID) {
+		_ = setDefaultDeviceUIDForKind(2, prev.SystemOutputUID)
+	}
 }
 
 type deviceWatcher struct {

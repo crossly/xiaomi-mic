@@ -1551,17 +1551,15 @@ func (m *Manager) handleATVVAudio(peripheralID string, data []byte) {
 		return
 	}
 
-	// Decode first complete frame directly into reusable dispatch buffer (zero heap allocations).
-	m.pcmDispatch = m.decoder.DecodeInto(m.pcmDispatch, frame)
-	atvv.SmoothPCMInPlace(m.pcmDispatch)
+	// Decode and smooth first complete frame directly into reusable dispatch buffer (single pass, zero heap allocations).
+	m.pcmDispatch = m.decoder.DecodeAndSmoothInto(m.pcmDispatch, frame)
 	firstLen := len(m.pcmDispatch)
 
 	// Rare multi-frame burst path: decode any extra complete frames into a temporary slice.
 	var extraFrames [][]int16
 	for next := m.accumulator.TakeFrame(); next != nil; next = m.accumulator.TakeFrame() {
-		pcm := m.decoder.DecodeInto(m.pcmScratch, next)
+		pcm := m.decoder.DecodeAndSmoothInto(m.pcmScratch, next)
 		m.pcmScratch = pcm
-		atvv.SmoothPCMInPlace(pcm)
 		if cb != nil && len(pcm) > 0 {
 			cp := make([]int16, len(pcm))
 			copy(cp, pcm)

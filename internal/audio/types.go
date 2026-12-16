@@ -227,32 +227,151 @@ func ApplyGainAndMeterInto(dst []float32, samples []int16, gain float32) (out []
 		dst = dst[:n]
 	}
 
+	// Bounds check elimination hints for hot loops.
+	_ = dst[n-1]
+	_ = samples[n-1]
+
 	scale := gain * inv32768
-	var sumSq float64
-	var peak float64
-	for i, s := range samples {
-		v := float32(s) * scale
-		if v > 1.0 {
-			v = 1.0
-			clips++
-		} else if v < -1.0 {
-			v = -1.0
-			clips++
+	var sumSq float32
+	var peak float32
+
+	if gain <= 1.0 && gain >= 0 {
+		// Fast path (default <= 100% gain): clipping is mathematically impossible for int16 * scale.
+		// 4-way unrolled float32 accumulation avoids per-sample float64 conversions and clamp branches.
+		i := 0
+		for ; i+3 < n; i += 4 {
+			v0 := float32(samples[i]) * scale
+			v1 := float32(samples[i+1]) * scale
+			v2 := float32(samples[i+2]) * scale
+			v3 := float32(samples[i+3]) * scale
+			dst[i] = v0
+			dst[i+1] = v1
+			dst[i+2] = v2
+			dst[i+3] = v3
+
+			sumSq += v0*v0 + v1*v1 + v2*v2 + v3*v3
+
+			a0 := v0
+			if a0 < 0 {
+				a0 = -a0
+			}
+			a1 := v1
+			if a1 < 0 {
+				a1 = -a1
+			}
+			a2 := v2
+			if a2 < 0 {
+				a2 = -a2
+			}
+			a3 := v3
+			if a3 < 0 {
+				a3 = -a3
+			}
+			if a0 > peak {
+				peak = a0
+			}
+			if a1 > peak {
+				peak = a1
+			}
+			if a2 > peak {
+				peak = a2
+			}
+			if a3 > peak {
+				peak = a3
+			}
 		}
-		dst[i] = v
-		f := float64(v)
-		sumSq += f * f
-		if f < 0 {
-			f = -f
+		for ; i < n; i++ {
+			v := float32(samples[i]) * scale
+			dst[i] = v
+			sumSq += v * v
+			a := v
+			if a < 0 {
+				a = -a
+			}
+			if a > peak {
+				peak = a
+			}
 		}
-		if f > peak {
-			peak = f
+	} else {
+		i := 0
+		for ; i+3 < n; i += 4 {
+			v0 := float32(samples[i]) * scale
+			v1 := float32(samples[i+1]) * scale
+			v2 := float32(samples[i+2]) * scale
+			v3 := float32(samples[i+3]) * scale
+
+			if v0 > 1.0 {
+				v0 = 1.0
+				clips++
+			} else if v0 < -1.0 {
+				v0 = -1.0
+				clips++
+			}
+			if v1 > 1.0 {
+				v1 = 1.0
+				clips++
+			} else if v1 < -1.0 {
+				v1 = -1.0
+				clips++
+			}
+			if v2 > 1.0 {
+				v2 = 1.0
+				clips++
+			} else if v2 < -1.0 {
+				v2 = -1.0
+				clips++
+			}
+			if v3 > 1.0 {
+				v3 = 1.0
+				clips++
+			} else if v3 < -1.0 {
+				v3 = -1.0
+				clips++
+			}
+
+			dst[i] = v0
+			dst[i+1] = v1
+			dst[i+2] = v2
+			dst[i+3] = v3
+
+			sumSq += v0*v0 + v1*v1 + v2*v2 + v3*v3
+			if v0 < 0 {
+				v0 = -v0
+			}
+			if v1 < 0 {
+				v1 = -v1
+			}
+			if v2 < 0 {
+				v2 = -v2
+			}
+			if v3 < 0 {
+				v3 = -v3
+			}
+			peak = max(peak, max(max(v0, v1), max(v2, v3)))
+		}
+		for ; i < n; i++ {
+			v := float32(samples[i]) * scale
+			if v > 1.0 {
+				v = 1.0
+				clips++
+			} else if v < -1.0 {
+				v = -1.0
+				clips++
+			}
+			dst[i] = v
+			sumSq += v * v
+			if v < 0 {
+				v = -v
+			}
+			if v > peak {
+				peak = v
+			}
 		}
 	}
 
-	rms := math.Sqrt(sumSq / float64(n))
+	rms := math.Sqrt(float64(sumSq) / float64(n))
 	rmsDB = amplitudeToDBFS(rms)
-	peakDB = amplitudeToDBFS(peak)
+	peakDB = amplitudeToDBFS(float64(peak))
 	norm = (rmsDB - minVolumeDB) * invRangeDB
 	if norm < 0 {
 		norm = 0

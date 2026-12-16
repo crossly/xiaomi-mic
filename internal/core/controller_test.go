@@ -2000,3 +2000,88 @@ func TestVirtualAudioDriverAutoInstallCancelDoesNotNag(t *testing.T) {
 		t.Fatalf("expected second launch not to nag after cancel: calls %d -> %d", callsAfterFirst, callsAfterSecond)
 	}
 }
+
+func TestVirtualAudioDriverPreservesMacOSSystemDefaults(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	speakers := audio.DeviceInfo{ID: 1, UID: "BuiltInSpeaker", Name: "MacBook Pro Speakers", OutputChannels: 2}
+	xiaomiMic := audio.DeviceInfo{
+		ID: 42, UID: audio.XiaomiMicDriverUID, Name: audio.XiaomiMicDriverName,
+		OutputChannels: 2, InputChannels: 2, TransportType: audio.TransportTypeUSB,
+		IsVirtual: true, IsRecommended: true, ChannelKind: audio.ChannelXiaomiMic2ch,
+	}
+
+	audioMock := newMockAudio([]audio.DeviceInfo{speakers})
+	drvMock := &mockDriverInstaller{
+		info: audio.BundledDriverInfo{
+			BundledPath:      "/fake/XiaomiMicAudio.driver",
+			BundledAvailable: true,
+		},
+		onInstall: func() {
+			audioMock.mu.Lock()
+			audioMock.devices = []audio.DeviceInfo{xiaomiMic, speakers}
+			audioMock.mu.Unlock()
+		},
+	}
+
+	var (
+		mu              sync.Mutex
+		snapshotCalls   int
+		restoreCalls    int
+		restoredPrev    audio.DefaultSystemAudioDevices
+		restoredDrvUID  string
+	)
+	origDefaults := audio.DefaultSystemAudioDevices{
+		InputUID:        "BuiltInMicUID",
+		OutputUID:       "BuiltInSpeakerUID",
+		SystemOutputUID: "BuiltInSpeakerUID",
+	}
+
+	zero := time.Duration(0)
+	poll := 10 * time.Millisecond
+	ctrl := NewControllerWithDeps(cfgPath, Deps{
+		BLE:                    newMockBLE(),
+		Audio:                  audioMock,
+		HID:                    newMockHID(),
+		Input:                  &mockInjector{},
+		Permissions:            &mockPerms{snap: permissions.Snapshot{Bluetooth: permissions.StatusGranted}},
+		Startup:                &mockStartup{state: startup.StateNotRegistered},
+		DriverInstaller:        drvMock,
+		DriverAutoInstallDelay: &zero,
+		DriverPollInterval:     &poll,
+		SnapshotSystemDefaults: func() audio.DefaultSystemAudioDevices {
+			mu.Lock()
+			snapshotCalls++
+			mu.Unlock()
+			return origDefaults
+		},
+		RestoreSystemDefaults: func(prev audio.DefaultSystemAudioDevices, driverUID string) {
+			mu.Lock()
+			restoreCalls++
+			restoredPrev = prev
+			restoredDrvUID = driverUID
+			mu.Unlock()
+		},
+	})
+	if err := ctrl.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = ctrl.Close() }()
+
+	waitUntil(t, 2*time.Second, func() bool {
+		snap := ctrl.Snapshot()
+		return snap.DriverPhase == audio.DriverPhaseInstalled &&
+			snap.SelectedAudioUID == audio.XiaomiMicDriverUID
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if snapshotCalls != 1 {
+		t.Fatalf("expected 1 snapshot call before driver install, got %d", snapshotCalls)
+	}
+	if restoreCalls < 1 {
+		t.Fatalf("expected >= 1 restore calls after driver reload, got %d", restoreCalls)
+	}
+	if restoredPrev != origDefaults || restoredDrvUID != audio.XiaomiMicDriverUID {
+		t.Fatalf("unexpected restore args: prev=%+v drvUID=%q", restoredPrev, restoredDrvUID)
+	}
+}

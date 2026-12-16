@@ -1,9 +1,10 @@
 package ui
 
 import (
-	"bytes"
+	"encoding/binary"
+	"hash/adler32"
+	"hash/crc32"
 	"image"
-	"image/png"
 	"math"
 	"sync"
 )
@@ -59,12 +60,79 @@ func newTemplateCanvas() *image.NRGBA {
 	return image.NewNRGBA(image.Rect(0, 0, trayIconSize, trayIconSize))
 }
 
+// encodePNG writes a compact RFC-2083 stored-block RGBA PNG directly into a single pre-sized buffer,
+// avoiding compress/flate's ~800 KB writer allocation for tiny 36x36 template tray icons.
 func encodePNG(img *image.NRGBA) []byte {
-	var buf bytes.Buffer
-	buf.Grow(512)
-	enc := png.Encoder{CompressionLevel: png.BestSpeed}
-	_ = enc.Encode(&buf, img)
-	return buf.Bytes()
+	w := img.Bounds().Dx()
+	h := img.Bounds().Dy()
+	rowBytes := w * 4
+	rawLen := h * (1 + rowBytes) // 1 filter byte (0) + RGBA row per scanline
+	// zlib stream: 2-byte header + 5-byte stored-block header + rawLen + 4-byte Adler-32
+	idatPayloadLen := 2 + 5 + rawLen + 4
+	// PNG total: 8 sig + (12+13 IHDR) + (12+idatPayloadLen IDAT) + (12 IEND)
+	totalLen := 8 + 25 + 12 + idatPayloadLen + 12
+
+	out := make([]byte, totalLen)
+	pos := 0
+
+	// PNG signature
+	copy(out[pos:], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	pos += 8
+
+	// IHDR chunk (13 bytes payload)
+	binary.BigEndian.PutUint32(out[pos:], 13)
+	pos += 4
+	ihdrStart := pos
+	copy(out[pos:], "IHDR")
+	pos += 4
+	binary.BigEndian.PutUint32(out[pos:], uint32(w))
+	binary.BigEndian.PutUint32(out[pos+4:], uint32(h))
+	out[pos+8] = 8  // bit depth
+	out[pos+9] = 6  // color type: Truecolor + Alpha (RGBA)
+	out[pos+10] = 0 // compression method: deflate
+	out[pos+11] = 0 // filter method: adaptive
+	out[pos+12] = 0 // interlace: none
+	pos += 13
+	binary.BigEndian.PutUint32(out[pos:], crc32.ChecksumIEEE(out[ihdrStart:pos]))
+	pos += 4
+
+	// IDAT chunk (uncompressed stored deflate block; rawLen <= 65535 for 36x36)
+	binary.BigEndian.PutUint32(out[pos:], uint32(idatPayloadLen))
+	pos += 4
+	idatStart := pos
+	copy(out[pos:], "IDAT")
+	pos += 4
+	// zlib header: CMF=0x78 (deflate 32K), FLG=0x01 (check bits, no dict)
+	out[pos] = 0x78
+	out[pos+1] = 0x01
+	pos += 2
+	// Deflate final stored block header: BFINAL=1, BTYPE=00 -> 0x01, LEN, NLEN
+	out[pos] = 0x01
+	binary.LittleEndian.PutUint16(out[pos+1:], uint16(rawLen))
+	binary.LittleEndian.PutUint16(out[pos+3:], ^uint16(rawLen))
+	pos += 5
+
+	rawStart := pos
+	for y := 0; y < h; y++ {
+		out[pos] = 0 // Filter type 0 (None)
+		pos++
+		srcOff := y * img.Stride
+		copy(out[pos:pos+rowBytes], img.Pix[srcOff:srcOff+rowBytes])
+		pos += rowBytes
+	}
+	binary.BigEndian.PutUint32(out[pos:], adler32.Checksum(out[rawStart:pos]))
+	pos += 4
+	binary.BigEndian.PutUint32(out[pos:], crc32.ChecksumIEEE(out[idatStart:pos]))
+	pos += 4
+
+	// IEND chunk
+	binary.BigEndian.PutUint32(out[pos:], 0)
+	pos += 4
+	iendStart := pos
+	copy(out[pos:], "IEND")
+	pos += 4
+	binary.BigEndian.PutUint32(out[pos:], crc32.ChecksumIEEE(out[iendStart:pos]))
+	return out
 }
 
 func drawMicBase(img *image.NRGBA, cx float64, filled bool) {

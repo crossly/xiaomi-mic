@@ -252,6 +252,67 @@ uint32_t audio_default_output_device_id(void) {
     return (uint32_t)devID;
 }
 
+static AudioObjectPropertySelector defaultDeviceSelectorForKind(int kind) {
+    switch (kind) {
+    case 0:
+        return kAudioHardwarePropertyDefaultInputDevice;
+    case 2:
+        return kAudioHardwarePropertyDefaultSystemOutputDevice;
+    default:
+        return kAudioHardwarePropertyDefaultOutputDevice;
+    }
+}
+
+char *audio_default_device_uid(int kind) {
+    AudioObjectPropertyAddress addr = {
+        defaultDeviceSelectorForKind(kind),
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioDeviceID devID = kAudioObjectUnknown;
+    UInt32 size = (UInt32)sizeof(devID);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &devID) != noErr || devID == kAudioObjectUnknown) {
+        return strdup("");
+    }
+    return getDeviceStringProp(devID, kAudioDevicePropertyDeviceUID);
+}
+
+int audio_set_default_device_by_uid(int kind, const char *uid) {
+    if (!uid || uid[0] == '\0') {
+        return -1;
+    }
+    CFStringRef cfUID = CFStringCreateWithCString(kCFAllocatorDefault, uid, kCFStringEncodingUTF8);
+    if (!cfUID) {
+        return -1;
+    }
+    AudioDeviceID devID = kAudioObjectUnknown;
+    AudioValueTranslation translation;
+    translation.mInputData = &cfUID;
+    translation.mInputDataSize = (UInt32)sizeof(CFStringRef);
+    translation.mOutputData = &devID;
+    translation.mOutputDataSize = (UInt32)sizeof(AudioDeviceID);
+
+    AudioObjectPropertyAddress translateAddr = {
+        kAudioHardwarePropertyDeviceForUID,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 transSize = (UInt32)sizeof(translation);
+    OSStatus err = AudioObjectGetPropertyData(kAudioObjectSystemObject, &translateAddr, 0, NULL, &transSize, &translation);
+    CFRelease(cfUID);
+    if (err != noErr || devID == kAudioObjectUnknown) {
+        return (int)(err != noErr ? err : -1);
+    }
+
+    AudioObjectPropertyAddress setAddr = {
+        defaultDeviceSelectorForKind(kind),
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    err = AudioObjectSetPropertyData(kAudioObjectSystemObject, &setAddr, 0, NULL, (UInt32)sizeof(devID), &devID);
+    return (int)err;
+}
+
 static OSStatus audioDevicesPropertyListener(
     AudioObjectID inObjectID,
     UInt32 inNumberAddresses,

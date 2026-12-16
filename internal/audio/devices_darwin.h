@@ -23,6 +23,8 @@ AudioDeviceListC audio_list_devices(void);
 void audio_free_device_list(AudioDeviceListC list);
 int audio_ensure_unity_volume(uint32_t device_id);
 uint32_t audio_default_output_device_id(void);
+char *audio_default_device_uid(int kind);
+int audio_set_default_device_by_uid(int kind, const char *uid);
 int audio_watch_devices_add(uintptr_t handle);
 void audio_watch_devices_remove(uintptr_t handle);
 

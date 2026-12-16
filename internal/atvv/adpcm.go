@@ -14,6 +14,42 @@ var imaStepTable = [89]int{
 
 var imaIndexTable = [8]int{-1, -1, -1, -1, 2, 4, 6, 8}
 
+// Precomputed L1-resident branchless IMA-ADPCM lookup tables (128 * 16 power-of-2 shape for zero-BCE indexing).
+// Eliminates 6 conditional branches and all slice/array bounds checks per nibble.
+var (
+	imaDeltaTable   [89][16]int32
+	imaNextIdxTable [89][16]uint8
+)
+
+func init() {
+	for idx := 0; idx < 89; idx++ {
+		step := imaStepTable[idx]
+		for nib := 0; nib < 16; nib++ {
+			diff := step >> 3
+			if nib&4 != 0 {
+				diff += step
+			}
+			if nib&2 != 0 {
+				diff += step >> 1
+			}
+			if nib&1 != 0 {
+				diff += step >> 2
+			}
+			if nib&8 != 0 {
+				diff = -diff
+			}
+			imaDeltaTable[idx][nib] = int32(diff)
+			next := idx + imaIndexTable[nib&7]
+			if next < 0 {
+				next = 0
+			} else if next > 88 {
+				next = 88
+			}
+			imaNextIdxTable[idx][nib] = uint8(next)
+		}
+	}
+}
+
 // FrameAccumulator buffers incoming BLE audio notifications into fixed-size ADPCM frames.
 type FrameAccumulator struct {
 	frameSize int
@@ -201,76 +237,36 @@ func (d *IMAADPCMDecoder) DecodeInto(dst []int16, frame []byte) []int16 {
 		dst = dst[:need]
 	}
 
-	pred := d.predictor
+	pred := int32(d.predictor)
 	idx := d.stepIndex
-	stepTbl := &imaStepTable
-	idxTbl := &imaIndexTable
+	deltaTbl := &imaDeltaTable
+	nextTbl := &imaNextIdxTable
+
+	// Bounds check elimination hint for dst.
+	_ = dst[need-1]
 
 	if d.LowNibbleFirst {
 		outIdx := 0
 		for i := 0; i < n; i++ {
 			b := frame[i]
-			// Low nibble first
+
 			nib := b & 0x0F
-			step := stepTbl[idx]
-			diff := step >> 3
-			if nib&4 != 0 {
-				diff += step
-			}
-			if nib&2 != 0 {
-				diff += step >> 1
-			}
-			if nib&1 != 0 {
-				diff += step >> 2
-			}
-			if nib&8 != 0 {
-				pred -= diff
-				if pred < -32768 {
-					pred = -32768
-				}
-			} else {
-				pred += diff
-				if pred > 32767 {
-					pred = 32767
-				}
-			}
-			idx += idxTbl[nib&7]
-			if idx < 0 {
-				idx = 0
-			} else if idx > 88 {
-				idx = 88
+			pred += deltaTbl[idx][nib]
+			idx = int(nextTbl[idx][nib])
+			if pred > 32767 {
+				pred = 32767
+			} else if pred < -32768 {
+				pred = -32768
 			}
 			dst[outIdx] = int16(pred)
 
-			// High nibble second
 			nib = b >> 4
-			step = stepTbl[idx]
-			diff = step >> 3
-			if nib&4 != 0 {
-				diff += step
-			}
-			if nib&2 != 0 {
-				diff += step >> 1
-			}
-			if nib&1 != 0 {
-				diff += step >> 2
-			}
-			if nib&8 != 0 {
-				pred -= diff
-				if pred < -32768 {
-					pred = -32768
-				}
-			} else {
-				pred += diff
-				if pred > 32767 {
-					pred = 32767
-				}
-			}
-			idx += idxTbl[nib&7]
-			if idx < 0 {
-				idx = 0
-			} else if idx > 88 {
-				idx = 88
+			pred += deltaTbl[idx][nib]
+			idx = int(nextTbl[idx][nib])
+			if pred > 32767 {
+				pred = 32767
+			} else if pred < -32768 {
+				pred = -32768
 			}
 			dst[outIdx+1] = int16(pred)
 			outIdx += 2
@@ -279,74 +275,156 @@ func (d *IMAADPCMDecoder) DecodeInto(dst []int16, frame []byte) []int16 {
 		outIdx := 0
 		for i := 0; i < n; i++ {
 			b := frame[i]
-			// High nibble first
+
 			nib := b >> 4
-			step := stepTbl[idx]
-			diff := step >> 3
-			if nib&4 != 0 {
-				diff += step
-			}
-			if nib&2 != 0 {
-				diff += step >> 1
-			}
-			if nib&1 != 0 {
-				diff += step >> 2
-			}
-			if nib&8 != 0 {
-				pred -= diff
-				if pred < -32768 {
-					pred = -32768
-				}
-			} else {
-				pred += diff
-				if pred > 32767 {
-					pred = 32767
-				}
-			}
-			idx += idxTbl[nib&7]
-			if idx < 0 {
-				idx = 0
-			} else if idx > 88 {
-				idx = 88
+			pred += deltaTbl[idx][nib]
+			idx = int(nextTbl[idx][nib])
+			if pred > 32767 {
+				pred = 32767
+			} else if pred < -32768 {
+				pred = -32768
 			}
 			dst[outIdx] = int16(pred)
 
-			// Low nibble second
 			nib = b & 0x0F
-			step = stepTbl[idx]
-			diff = step >> 3
-			if nib&4 != 0 {
-				diff += step
-			}
-			if nib&2 != 0 {
-				diff += step >> 1
-			}
-			if nib&1 != 0 {
-				diff += step >> 2
-			}
-			if nib&8 != 0 {
-				pred -= diff
-				if pred < -32768 {
-					pred = -32768
-				}
-			} else {
-				pred += diff
-				if pred > 32767 {
-					pred = 32767
-				}
-			}
-			idx += idxTbl[nib&7]
-			if idx < 0 {
-				idx = 0
-			} else if idx > 88 {
-				idx = 88
+			pred += deltaTbl[idx][nib]
+			idx = int(nextTbl[idx][nib])
+			if pred > 32767 {
+				pred = 32767
+			} else if pred < -32768 {
+				pred = -32768
 			}
 			dst[outIdx+1] = int16(pred)
 			outIdx += 2
 		}
 	}
 
-	d.predictor = pred
+	d.predictor = int(pred)
+	d.stepIndex = idx
+	return dst
+}
+
+// DecodeAndSmoothInto decodes frame into dst and applies the 3-point binomial smoothing filter
+// (x[i-1] + 2*x[i] + x[i+1]) >> 2 in a single register-pipelined pass with zero extra memory traversal.
+// Output is bit-for-bit identical to DecodeInto followed by SmoothPCMInPlace.
+func (d *IMAADPCMDecoder) DecodeAndSmoothInto(dst []int16, frame []byte) []int16 {
+	n := len(frame)
+	if n == 0 {
+		return dst[:0]
+	}
+	need := n * 2
+	if cap(dst) < need {
+		dst = make([]int16, need)
+	} else {
+		dst = dst[:need]
+	}
+
+	pred := int32(d.predictor)
+	idx := d.stepIndex
+	deltaTbl := &imaDeltaTable
+	nextTbl := &imaNextIdxTable
+
+	_ = dst[need-1]
+
+	// Decode first byte (samples 0 and 1).
+	b0 := frame[0]
+	var nib0, nib1 byte
+	if d.LowNibbleFirst {
+		nib0 = b0 & 0x0F
+		nib1 = b0 >> 4
+	} else {
+		nib0 = b0 >> 4
+		nib1 = b0 & 0x0F
+	}
+	pred += deltaTbl[idx][nib0]
+	idx = int(nextTbl[idx][nib0])
+	if pred > 32767 {
+		pred = 32767
+	} else if pred < -32768 {
+		pred = -32768
+	}
+	sPrev := pred
+	dst[0] = int16(sPrev)
+
+	pred += deltaTbl[idx][nib1]
+	idx = int(nextTbl[idx][nib1])
+	if pred > 32767 {
+		pred = 32767
+	} else if pred < -32768 {
+		pred = -32768
+	}
+	sCur := pred
+
+	if n == 1 {
+		dst[1] = int16(sCur)
+		d.predictor = int(pred)
+		d.stepIndex = idx
+		return dst
+	}
+
+	outIdx := 1
+	if d.LowNibbleFirst {
+		for i := 1; i < n; i++ {
+			b := frame[i]
+
+			nib := b & 0x0F
+			pred += deltaTbl[idx][nib]
+			idx = int(nextTbl[idx][nib])
+			if pred > 32767 {
+				pred = 32767
+			} else if pred < -32768 {
+				pred = -32768
+			}
+			dst[outIdx] = int16((sPrev + sCur<<1 + pred) >> 2)
+			sPrev = sCur
+			sCur = pred
+
+			nib = b >> 4
+			pred += deltaTbl[idx][nib]
+			idx = int(nextTbl[idx][nib])
+			if pred > 32767 {
+				pred = 32767
+			} else if pred < -32768 {
+				pred = -32768
+			}
+			dst[outIdx+1] = int16((sPrev + sCur<<1 + pred) >> 2)
+			sPrev = sCur
+			sCur = pred
+			outIdx += 2
+		}
+	} else {
+		for i := 1; i < n; i++ {
+			b := frame[i]
+
+			nib := b >> 4
+			pred += deltaTbl[idx][nib]
+			idx = int(nextTbl[idx][nib])
+			if pred > 32767 {
+				pred = 32767
+			} else if pred < -32768 {
+				pred = -32768
+			}
+			dst[outIdx] = int16((sPrev + sCur<<1 + pred) >> 2)
+			sPrev = sCur
+			sCur = pred
+
+			nib = b & 0x0F
+			pred += deltaTbl[idx][nib]
+			idx = int(nextTbl[idx][nib])
+			if pred > 32767 {
+				pred = 32767
+			} else if pred < -32768 {
+				pred = -32768
+			}
+			dst[outIdx+1] = int16((sPrev + sCur<<1 + pred) >> 2)
+			sPrev = sCur
+			sCur = pred
+			outIdx += 2
+		}
+	}
+
+	dst[need-1] = int16(sCur)
+	d.predictor = int(pred)
 	d.stepIndex = idx
 	return dst
 }

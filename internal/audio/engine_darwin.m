@@ -500,11 +500,18 @@ int audio_engine_set_monitor(void *enginePtr, int enabled, char **err_out) {
 }
 
 int audio_engine_enqueue(void *enginePtr, const float *samples, int count) {
-    if (!enginePtr) {
+    if (!enginePtr || !samples || count <= 0) {
         return 0;
     }
     XMOutputEngine *eng = (__bridge XMOutputEngine *)enginePtr;
-    return [eng enqueueSamples:samples count:count];
+    int written = 0;
+    if (atomic_load_explicit(&eng->_primaryRunningAtomic, memory_order_acquire)) {
+        written = xmRingWrite(&eng->_primaryRing, samples, count);
+    }
+    if (atomic_load_explicit(&eng->_monitorRunningAtomic, memory_order_acquire)) {
+        xmRingWrite(&eng->_monitorRing, samples, count);
+    }
+    return written;
 }
 
 void audio_engine_flush(void *enginePtr) {
@@ -512,7 +519,8 @@ void audio_engine_flush(void *enginePtr) {
         return;
     }
     XMOutputEngine *eng = (__bridge XMOutputEngine *)enginePtr;
-    [eng flush];
+    xmRingFlush(&eng->_primaryRing);
+    xmRingFlush(&eng->_monitorRing);
 }
 
 int audio_engine_queued(void *enginePtr) {
@@ -520,7 +528,7 @@ int audio_engine_queued(void *enginePtr) {
         return 0;
     }
     XMOutputEngine *eng = (__bridge XMOutputEngine *)enginePtr;
-    return [eng queuedCount];
+    return xmRingCount(&eng->_primaryRing);
 }
 
 void audio_engine_free_err(char *err_str) {

@@ -245,3 +245,34 @@ func TestModelAndAdmission(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeAndSmoothIntoMatchesTwoPassBitForBit(t *testing.T) {
+	frame := make([]byte, 120)
+	for i := range frame {
+		frame[i] = byte((i*73 + 19) & 0xFF)
+	}
+	for _, lowFirst := range []bool{true, false} {
+		decTwoPass := NewIMAADPCMDecoder(lowFirst)
+		decFused := NewIMAADPCMDecoder(lowFirst)
+		decTwoPass.Sync(1234, 17)
+		decFused.Sync(1234, 17)
+
+		want := decTwoPass.DecodeInto(nil, frame)
+		SmoothPCMInPlace(want)
+		got := decFused.DecodeAndSmoothInto(nil, frame)
+
+		if len(got) != len(want) {
+			t.Fatalf("lowFirst=%v: len=%d want %d", lowFirst, len(got), len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("lowFirst=%v: mismatch at sample %d: got %d want %d", lowFirst, i, got[i], want[i])
+			}
+		}
+		p1, idx1 := decTwoPass.State()
+		p2, idx2 := decFused.State()
+		if p1 != p2 || idx1 != idx2 {
+			t.Fatalf("lowFirst=%v: decoder state mismatch (%d,%d) vs (%d,%d)", lowFirst, p2, idx2, p1, idx1)
+		}
+	}
+}

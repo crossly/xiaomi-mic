@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/url"
 	"os"
 	"strings"
@@ -210,6 +211,8 @@ type Deps struct {
 	RevealApp              func() error
 	OpenBluetoothSettings  func() error
 	OpenURL                func(rawURL string) error
+	SnapshotSystemDefaults func() audio.DefaultSystemAudioDevices
+	RestoreSystemDefaults  func(prev audio.DefaultSystemAudioDevices, driverUID string)
 }
 
 type realHIDMonitor struct {
@@ -283,6 +286,8 @@ type Controller struct {
 	revealApp              func() error
 	openBluetoothSettings  func() error
 	openURL                func(rawURL string) error
+	snapshotSystemDefaults func() audio.DefaultSystemAudioDevices
+	restoreSystemDefaults  func(prev audio.DefaultSystemAudioDevices, driverUID string)
 	resumeReconnectDelay   time.Duration
 	driverAutoInstallDelay time.Duration
 	driverPollInterval     time.Duration
@@ -330,6 +335,19 @@ type Controller struct {
 
 	lastLevelEmit  time.Time
 	lastButtonMask atomic.Uint32
+
+	// Lock-free hot-path caches (0 allocs, 0 mutex contention on Snapshot/AudioLevel/HID).
+	snapCache         atomic.Pointer[Snapshot]
+	snapDirty         atomic.Bool
+	mappingActive     atomic.Bool
+	bindingTable      atomic.Pointer[[keymap.ButtonCount][3]config.ButtonBinding]
+	testToneAtom      atomic.Bool
+	levelActiveAtom   atomic.Bool
+	levelNormBits     atomic.Uint64
+	levelRMSBits      atomic.Uint64
+	levelPeakBits     atomic.Uint64
+	levelClipsAtom    atomic.Uint64
+	lastLevelEmitNano atomic.Int64
 
 	subMu          sync.Mutex
 	nextSubID      uint64
@@ -477,6 +495,27 @@ func NewControllerWithDeps(cfgPath string, deps Deps) *Controller {
 		driverPoll = *deps.DriverPollInterval
 	}
 
+	snapSysDefFn := deps.SnapshotSystemDefaults
+	restoreSysDefFn := deps.RestoreSystemDefaults
+	if snapSysDefFn == nil || restoreSysDefFn == nil {
+		if deps.Audio != nil {
+			// Hermetic no-op defaults when Audio is injected in unit tests.
+			if snapSysDefFn == nil {
+				snapSysDefFn = func() audio.DefaultSystemAudioDevices { return audio.DefaultSystemAudioDevices{} }
+			}
+			if restoreSysDefFn == nil {
+				restoreSysDefFn = func(audio.DefaultSystemAudioDevices, string) {}
+			}
+		} else {
+			if snapSysDefFn == nil {
+				snapSysDefFn = audio.GetDefaultSystemAudioDevices
+			}
+			if restoreSysDefFn == nil {
+				restoreSysDefFn = audio.RestoreSystemAudioDefaultsIfHijacked
+			}
+		}
+	}
+
 	c := &Controller{
 		cfgPath:                cfgPath,
 		logger:                 logger,
@@ -494,6 +533,8 @@ func NewControllerWithDeps(cfgPath string, deps Deps) *Controller {
 		revealApp:              revealFn,
 		openBluetoothSettings:  openBTSettingsFn,
 		openURL:                openURLFn,
+		snapshotSystemDefaults: snapSysDefFn,
+		restoreSystemDefaults:  restoreSysDefFn,
 		resumeReconnectDelay:   resumeDelay,
 		driverAutoInstallDelay: autoDriverDelay,
 		driverPollInterval:     driverPoll,
@@ -527,6 +568,9 @@ func NewControllerWithDeps(cfgPath string, deps Deps) *Controller {
 		c.handleGestureEvent,
 	)
 
+	c.rebuildBindingTableLocked()
+	c.syncMappingActiveLocked()
+	c.publishSnapshotLocked()
 	c.wireCallbacks()
 	return c
 }
@@ -622,6 +666,9 @@ func (c *Controller) Start() error {
 	shouldAutoInstallDriver := !c.hasVirtualAudioChannel && c.bundledDriver.BundledAvailable && !cfg.VirtualDriverAutoInstallDismissed
 	autoDelay := c.driverAutoInstallDelay
 	c.gesture.SetBindings(cfg.ButtonBindings)
+	c.rebuildBindingTableLocked()
+	c.syncMappingActiveLocked()
+	c.publishSnapshotLocked()
 	dockHook := c.onDockIconChange
 	showDock := cfg.ShowDockIcon
 	resolvedLang := i18n.Resolve(cfg.Language)
@@ -692,6 +739,7 @@ func (c *Controller) Close() error {
 		return nil
 	}
 	c.closed = true
+	c.syncMappingActiveLocked()
 	c.noticeGen++
 	c.stopNoticeTimerLocked()
 	c.voiceActive = false
@@ -765,10 +813,76 @@ func (c *Controller) Close() error {
 // Returned slices/maps are shared copy-on-write snapshots and must be treated as read-only;
 // call Snapshot.Clone() if a mutable copy is required.
 func (c *Controller) Snapshot() Snapshot {
+	var snap Snapshot
+	if !c.snapDirty.Load() {
+		if ptr := c.snapCache.Load(); ptr != nil {
+			snap = *ptr
+			snap.AudioLevel = c.loadAudioLevel()
+			return snap
+		}
+	}
 	c.mu.Lock()
-	snap := c.snapshotLocked()
+	snap = c.publishSnapshotLocked()
 	c.mu.Unlock()
+	snap.AudioLevel = c.loadAudioLevel()
 	return snap
+}
+
+func (c *Controller) publishSnapshotLocked() Snapshot {
+	snap := c.snapshotLocked()
+	c.snapCache.Store(&snap)
+	c.snapDirty.Store(false)
+	return snap
+}
+
+func (c *Controller) loadAudioLevel() audio.LevelSnapshot {
+	return audio.LevelSnapshot{
+		RMSdBFS:       math.Float64frombits(c.levelRMSBits.Load()),
+		PeakdBFS:      math.Float64frombits(c.levelPeakBits.Load()),
+		Normalized:    math.Float64frombits(c.levelNormBits.Load()),
+		ClippingCount: c.levelClipsAtom.Load(),
+		Active:        c.levelActiveAtom.Load(),
+	}
+}
+
+func (c *Controller) storeAudioLevel(lvl audio.LevelSnapshot) {
+	c.levelRMSBits.Store(math.Float64bits(lvl.RMSdBFS))
+	c.levelPeakBits.Store(math.Float64bits(lvl.PeakdBFS))
+	c.levelNormBits.Store(math.Float64bits(lvl.Normalized))
+	c.levelClipsAtom.Store(lvl.ClippingCount)
+	c.levelActiveAtom.Store(lvl.Active)
+}
+
+func (c *Controller) syncMappingActiveLocked() {
+	c.mappingActive.Store(!c.closed && c.cfg.CustomMappingEnabled && c.permSnap.CanMapButtons())
+}
+
+func triggerToSlot(tr config.ButtonTrigger) int {
+	switch tr {
+	case config.TriggerSingle:
+		return 0
+	case config.TriggerDouble:
+		return 1
+	case config.TriggerLong:
+		return 2
+	default:
+		return -1
+	}
+}
+
+func (c *Controller) rebuildBindingTableLocked() {
+	var tbl [keymap.ButtonCount][3]config.ButtonBinding
+	for i := 0; i < keymap.ButtonCount; i++ {
+		btn := keymap.ButtonByIndex(i)
+		if perBtn := c.cfg.ButtonBindings[string(btn)]; perBtn != nil {
+			for tr, b := range perBtn {
+				if slot := triggerToSlot(tr); slot >= 0 && b.Action != "" && b.Action != config.ActionDisabled {
+					tbl[i][slot] = cloneBinding(b)
+				}
+			}
+		}
+	}
+	c.bindingTable.Store(&tbl)
 }
 
 func (c *Controller) snapshotLocked() Snapshot {
@@ -972,11 +1086,13 @@ func (c *Controller) clearNoticeLocked() {
 	c.stopNoticeTimerLocked()
 	c.notice = ""
 	c.noticeKind = ""
+	c.snapDirty.Store(true)
 }
 
 func (c *Controller) setNoticeLocked(kind NoticeKind, msg string, autoDismiss time.Duration) {
 	c.noticeGen++
 	c.stopNoticeTimerLocked()
+	c.snapDirty.Store(true)
 	if msg == "" {
 		c.notice = ""
 		c.noticeKind = ""
@@ -998,6 +1114,7 @@ func (c *Controller) setNoticeLocked(kind NoticeKind, msg string, autoDismiss ti
 			c.notice = ""
 			c.noticeKind = ""
 			c.noticeTimer = nil
+			c.snapDirty.Store(true)
 			c.mu.Unlock()
 			c.emitSnapshot()
 		})
@@ -1149,6 +1266,7 @@ func (c *Controller) SelectAudioDevice(uid string) error {
 	c.cfg.SelectedAudioDeviceUID = uid
 	c.clearNoticeLocked()
 	c.saveConfigLocked()
+	c.snapDirty.Store(true)
 	c.mu.Unlock()
 
 	c.emitSnapshot()
@@ -1201,6 +1319,7 @@ func (c *Controller) startVirtualAudioDriverInstall(auto bool) error {
 	c.driverCancel = cancel
 	c.driverPhase = audio.DriverPhaseInstalling
 	c.driverError = ""
+	c.snapDirty.Store(true)
 	lang := i18n.Resolve(c.cfg.Language)
 	bundledPath := drvInfo.BundledPath
 	pollInterval := c.driverPollInterval
@@ -1209,6 +1328,7 @@ func (c *Controller) startVirtualAudioDriverInstall(auto bool) error {
 	c.emitSnapshot()
 
 	prompt := i18n.T(lang, "audio.driver.install_prompt")
+	prevDefaults := c.snapshotSystemDefaults()
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
@@ -1229,6 +1349,7 @@ func (c *Controller) startVirtualAudioDriverInstall(auto bool) error {
 					c.cfg.VirtualDriverAutoInstallDismissed = true
 					c.saveConfigLocked()
 				}
+				c.snapDirty.Store(true)
 				c.mu.Unlock()
 				c.emitSnapshot()
 				return
@@ -1236,6 +1357,7 @@ func (c *Controller) startVirtualAudioDriverInstall(auto bool) error {
 			c.driverPhase = audio.DriverPhaseError
 			c.driverError = err.Error()
 			c.setNoticeLocked(NoticeError, i18n.Tf(i18n.Resolve(c.cfg.Language), "audio.driver.install_failed", err.Error()), 0)
+			c.snapDirty.Store(true)
 			c.mu.Unlock()
 			c.emitSnapshot()
 			return
@@ -1243,10 +1365,16 @@ func (c *Controller) startVirtualAudioDriverInstall(auto bool) error {
 
 		// Wait for coreaudiod to finish reloading and expose XiaomiMic 2ch.
 		foundUID := c.waitForXiaomiMicAudioDevice(ctx, pollInterval, true)
+		// Immediately restore macOS system default input/output/system-output if CoreAudio
+		// auto-switched them to the newly loaded USB-transport virtual driver.
+		c.restoreSystemDefaults(prevDefaults, audio.XiaomiMicDriverUID)
 		_ = c.RefreshAudioDevices()
 		if foundUID != "" {
+			// Only switch XiaomiMic.app's own output device, never macOS system defaults.
 			_ = c.SelectAudioDevice(foundUID)
 		}
+		// Second safety pass after macOS default-device arbitration settles.
+		c.restoreSystemDefaults(prevDefaults, audio.XiaomiMicDriverUID)
 
 		afterInfo := c.driver.Detect()
 		c.mu.Lock()
@@ -1267,6 +1395,7 @@ func (c *Controller) startVirtualAudioDriverInstall(auto bool) error {
 		} else {
 			c.setNoticeLocked(NoticeSuccess, i18n.T(resolvedLang, "audio.driver.install_done_reload"), feedbackNoticeDuration)
 		}
+		c.snapDirty.Store(true)
 		c.mu.Unlock()
 		c.emitSnapshot()
 	}()
@@ -1289,6 +1418,7 @@ func (c *Controller) UninstallVirtualAudioDriver() error {
 	c.driverCancel = cancel
 	c.driverPhase = audio.DriverPhaseUninstalling
 	c.driverError = ""
+	c.snapDirty.Store(true)
 	lang := i18n.Resolve(c.cfg.Language)
 	pollInterval := c.driverPollInterval
 	c.mu.Unlock()
@@ -1296,6 +1426,7 @@ func (c *Controller) UninstallVirtualAudioDriver() error {
 	c.emitSnapshot()
 
 	prompt := i18n.T(lang, "audio.driver.uninstall_prompt")
+	prevDefaults := c.snapshotSystemDefaults()
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
@@ -1312,6 +1443,7 @@ func (c *Controller) UninstallVirtualAudioDriver() error {
 			if errors.Is(err, audio.ErrDriverInstallCanceled) {
 				c.driverPhase = audio.DriverPhaseIdle
 				c.driverError = ""
+				c.snapDirty.Store(true)
 				c.mu.Unlock()
 				c.emitSnapshot()
 				return
@@ -1319,12 +1451,14 @@ func (c *Controller) UninstallVirtualAudioDriver() error {
 			c.driverPhase = audio.DriverPhaseError
 			c.driverError = err.Error()
 			c.setNoticeLocked(NoticeError, i18n.Tf(i18n.Resolve(c.cfg.Language), "audio.driver.uninstall_failed", err.Error()), 0)
+			c.snapDirty.Store(true)
 			c.mu.Unlock()
 			c.emitSnapshot()
 			return
 		}
 
 		c.waitForXiaomiMicAudioDevice(ctx, pollInterval, false)
+		c.restoreSystemDefaults(prevDefaults, audio.XiaomiMicDriverUID)
 		_ = c.RefreshAudioDevices()
 
 		afterInfo := c.driver.Detect()
@@ -1343,6 +1477,7 @@ func (c *Controller) UninstallVirtualAudioDriver() error {
 		c.cfg.VirtualDriverAutoInstallDismissed = true
 		c.saveConfigLocked()
 		c.setNoticeLocked(NoticeSuccess, i18n.T(i18n.Resolve(c.cfg.Language), "audio.driver.uninstall_done"), feedbackNoticeDuration)
+		c.snapDirty.Store(true)
 		c.mu.Unlock()
 		c.emitSnapshot()
 	}()
@@ -1428,7 +1563,9 @@ func (c *Controller) ToggleTestTone() error {
 		c.audio.StopTestTone()
 		c.mu.Lock()
 		c.testTonePlaying = false
+		c.testToneAtom.Store(false)
 		c.clearNoticeLocked()
+		c.snapDirty.Store(true)
 		c.mu.Unlock()
 		c.emitSnapshot()
 		return nil
@@ -1440,7 +1577,9 @@ func (c *Controller) ToggleTestTone() error {
 	}
 	c.mu.Lock()
 	c.testTonePlaying = true
+	c.testToneAtom.Store(true)
 	c.clearNoticeLocked()
+	c.snapDirty.Store(true)
 	c.mu.Unlock()
 	c.emitSnapshot()
 	return nil
@@ -1477,6 +1616,7 @@ func (c *Controller) SetVoiceFnTapMode(enabled bool) error {
 func (c *Controller) SetCustomMappingEnabled(enabled bool) {
 	c.mu.Lock()
 	c.cfg.CustomMappingEnabled = enabled
+	c.syncMappingActiveLocked()
 	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	c.mu.Unlock()
@@ -1509,6 +1649,7 @@ func (c *Controller) SetButtonBinding(button string, trigger config.ButtonTrigge
 		perBtn[trigger] = cloneBinding(binding)
 	}
 	bindingsCopy := cloneBindings(c.cfg.ButtonBindings)
+	c.rebuildBindingTableLocked()
 	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	c.mu.Unlock()
@@ -1522,6 +1663,7 @@ func (c *Controller) ResetKeyBindings() {
 	c.mu.Lock()
 	c.cfg.ResetBindings()
 	bindingsCopy := cloneBindings(c.cfg.ButtonBindings)
+	c.rebuildBindingTableLocked()
 	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	c.mu.Unlock()
@@ -1539,6 +1681,8 @@ func (c *Controller) RefreshPermissions() permissions.Snapshot {
 	closed := c.closed
 	if !closed {
 		c.permSnap = snap
+		c.syncMappingActiveLocked()
+		c.snapDirty.Store(true)
 	}
 	c.mu.Unlock()
 	if !closed {
@@ -1657,6 +1801,7 @@ func (c *Controller) GuidePermission(kind permissions.Kind) {
 			if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 				c.setNoticeLocked(NoticeError, err.Error(), 0)
 			}
+			c.snapDirty.Store(true)
 		}
 		autoReconn := c.cfg.AutoReconnect
 		remoteConnected := c.remote.Connected
@@ -1691,6 +1836,9 @@ func (c *Controller) CancelPermissionGuide() {
 	c.guideCancel = nil
 	c.guidingPerm = nil
 	c.guideGen++
+	if hadGuide {
+		c.snapDirty.Store(true)
+	}
 	closed := c.closed
 	c.mu.Unlock()
 
@@ -1839,6 +1987,7 @@ func (c *Controller) CheckForUpdates(silent bool) {
 				c.updateState.Status = updater.StatusError
 				c.updateState.Error = err.Error()
 			}
+			c.snapDirty.Store(true)
 			c.mu.Unlock()
 			if !silent {
 				c.emitSnapshot()
@@ -1859,6 +2008,7 @@ func (c *Controller) CheckForUpdates(silent bool) {
 		} else {
 			c.updateState.Status = updater.StatusUpToDate
 		}
+		c.snapDirty.Store(true)
 		c.mu.Unlock()
 		c.emitSnapshot()
 	}()
@@ -1918,6 +2068,7 @@ func (c *Controller) InstallUpdate() error {
 				c.updateState.TotalBytes = total
 			}
 			c.updateState.Progress = prog
+			c.snapDirty.Store(true)
 			shouldEmit := c.lastUpdateProgressEmit.IsZero() || now.Sub(c.lastUpdateProgressEmit) >= 100*time.Millisecond || (total > 0 && downloaded >= total)
 			if shouldEmit {
 				c.lastUpdateProgressEmit = now
@@ -1954,6 +2105,7 @@ func (c *Controller) InstallUpdate() error {
 		}
 		c.updateState.Status = updater.StatusInstalling
 		c.updateState.Progress = 1
+		c.snapDirty.Store(true)
 		quitHook := c.onRequestQuit
 		c.mu.Unlock()
 
@@ -1978,6 +2130,7 @@ func (c *Controller) CancelUpdate() {
 	c.updateState.Progress = 0
 	c.updateState.DownloadedBytes = 0
 	c.updateState.Error = ""
+	c.snapDirty.Store(true)
 	c.mu.Unlock()
 
 	if cancel != nil {
@@ -2065,6 +2218,9 @@ func (c *Controller) ResetAllSettings() error {
 	c.setAudioDevicesLocked(devices)
 	c.selectedAudioUID = selectedUID
 	c.testTonePlaying = false
+	c.testToneAtom.Store(false)
+	c.rebuildBindingTableLocked()
+	c.syncMappingActiveLocked()
 	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	hook := c.onDockIconChange
@@ -2095,6 +2251,8 @@ func (c *Controller) HandleSystemSuspend() {
 	var stateChanged bool
 	if c.testTonePlaying {
 		c.testTonePlaying = false
+		c.testToneAtom.Store(false)
+		c.snapDirty.Store(true)
 		stateChanged = true
 	}
 	var releaseMod bool
@@ -2189,6 +2347,7 @@ func (c *Controller) handleBLEStateChange(st ble.DeviceState) {
 	prevConnected := c.remote.Connected
 	prevPhase := c.remote.Phase
 	c.remote = st.Clone()
+	c.snapDirty.Store(true)
 
 	if st.Connected && st.Phase == ble.PhaseReady && st.PeripheralID != "" {
 		if c.cfg.SavedRemote == nil ||
@@ -2325,20 +2484,29 @@ func (c *Controller) finishVoiceTrigger(gen uint64) {
 }
 
 func (c *Controller) handleAudioLevel(lvl audio.LevelSnapshot) {
-	now := time.Now()
-	toneNow := c.audio.IsTestTonePlaying()
+	// Lock-free hot path: store instantaneous metering atomically with zero mutex contention.
+	c.storeAudioLevel(lvl)
 
-	c.mu.Lock()
-	c.audioLevel = lvl
-	toneChanged := c.testTonePlaying != toneNow
-	if toneChanged {
-		c.testTonePlaying = toneNow
-	}
-	shouldEmitLevel := !lvl.Active || c.lastLevelEmit.IsZero() || now.Sub(c.lastLevelEmit) >= levelEmitMinSpacing
+	nowNano := time.Now().UnixNano()
+	lastNano := c.lastLevelEmitNano.Load()
+	shouldEmitLevel := !lvl.Active || lastNano == 0 || (nowNano-lastNano) >= int64(levelEmitMinSpacing)
 	if shouldEmitLevel {
-		c.lastLevelEmit = now
+		c.lastLevelEmitNano.Store(nowNano)
 	}
-	c.mu.Unlock()
+
+	toneNow := c.audio.IsTestTonePlaying()
+	toneChanged := c.testToneAtom.Load() != toneNow
+	if toneChanged {
+		c.mu.Lock()
+		if c.testTonePlaying != toneNow {
+			c.testTonePlaying = toneNow
+			c.testToneAtom.Store(toneNow)
+			c.snapDirty.Store(true)
+		} else {
+			toneChanged = false
+		}
+		c.mu.Unlock()
+	}
 
 	if shouldEmitLevel {
 		c.emitLevel(lvl)
@@ -2349,16 +2517,12 @@ func (c *Controller) handleAudioLevel(lvl audio.LevelSnapshot) {
 }
 
 func (c *Controller) handleHIDReport(usages []uint16) {
-	hasBtnSubs := c.buttonSubsSnap.Load() != nil
-	if hasBtnSubs {
+	enabled := c.mappingActive.Load()
+	if c.buttonSubsSnap.Load() != nil {
 		mask := keymap.UsagesToMask(usages)
-		c.mu.Lock()
-		enabled := c.cfg.CustomMappingEnabled && c.permSnap.CanMapButtons()
-		prev := uint16(c.lastButtonMask.Load())
+		prev := uint16(c.lastButtonMask.Swap(uint32(mask)))
 		toRelease := prev &^ mask
 		toPress := mask &^ prev
-		c.lastButtonMask.Store(uint32(mask))
-		c.mu.Unlock()
 
 		if toRelease != 0 || toPress != 0 {
 			now := time.Now()
@@ -2381,16 +2545,9 @@ func (c *Controller) handleHIDReport(usages []uint16) {
 				}
 			}
 		}
-		if !enabled {
-			return
-		}
-	} else {
-		c.mu.Lock()
-		enabled := c.cfg.CustomMappingEnabled && c.permSnap.CanMapButtons()
-		c.mu.Unlock()
-		if !enabled {
-			return
-		}
+	}
+	if !enabled {
+		return
 	}
 
 	c.gesture.HandleHIDUsages(usages)
@@ -2400,6 +2557,7 @@ func (c *Controller) handleHIDStatusChange(st hid.Status) {
 	c.mu.Lock()
 	prevConnected := c.hidStatus.Connected
 	c.hidStatus = st
+	c.snapDirty.Store(true)
 	c.mu.Unlock()
 
 	if st.Connected && (!prevConnected || !st.VoiceRemapActive) {
@@ -2409,27 +2567,25 @@ func (c *Controller) handleHIDStatusChange(st hid.Status) {
 }
 
 func (c *Controller) handleGestureEvent(ev keymap.GestureEvent) {
-	c.mu.Lock()
-	if c.closed || !c.cfg.CustomMappingEnabled || !c.permSnap.CanMapButtons() {
-		c.mu.Unlock()
+	if !c.mappingActive.Load() {
 		return
 	}
-	var binding config.ButtonBinding
-	if perBtn := c.cfg.ButtonBindings[string(ev.Button)]; perBtn != nil {
-		binding = perBtn[ev.Trigger]
+	btnIdx := keymap.ButtonIndex(ev.Button)
+	trigSlot := triggerToSlot(ev.Trigger)
+	if btnIdx < 0 || trigSlot < 0 {
+		return
 	}
+	tbl := c.bindingTable.Load()
+	if tbl == nil {
+		return
+	}
+	binding := tbl[btnIdx][trigSlot]
 	if binding.Action == "" || binding.Action == config.ActionDisabled {
-		c.mu.Unlock()
 		return
 	}
-	binding = cloneBinding(binding)
-	c.mu.Unlock()
 
 	if c.buttonSubsSnap.Load() != nil {
-		var pressed bool
-		if idx := keymap.ButtonIndex(ev.Button); idx >= 0 {
-			pressed = (uint16(c.lastButtonMask.Load()) & (uint16(1) << uint(idx))) != 0
-		}
+		pressed := (uint16(c.lastButtonMask.Load()) & (uint16(1) << uint(btnIdx))) != 0
 		c.emitButtonActivity(ButtonActivity{
 			Button:  ev.Button,
 			Trigger: ev.Trigger,
@@ -2609,6 +2765,7 @@ func (c *Controller) applyVoiceKeyMapping() error {
 	err := c.hid.ApplyVoiceKeyMapping(mode, fnTap, suppressPower)
 	c.mu.Lock()
 	c.hidStatus = c.hid.Status()
+	c.snapDirty.Store(true)
 	if err != nil {
 		if (hidConnected || bleConnected) && !strings.Contains(err.Error(), "no matching Xiaomi HID service found") {
 			c.setNoticeLocked(NoticeError, fmt.Sprintf("HID voice remap: %v", err), 0)
@@ -2644,6 +2801,7 @@ func (c *Controller) setAudioDevicesLocked(devices []audio.DeviceInfo) {
 		}
 	}
 	c.bundledDriver.ActiveInAudio = activeXiaomiMic
+	c.snapDirty.Store(true)
 }
 
 func (c *Controller) clearNoticeSilent() {
@@ -2654,6 +2812,7 @@ func (c *Controller) clearNoticeSilent() {
 
 func (c *Controller) saveConfigLocked() {
 	c.cfgSnap = cloneConfig(c.cfg)
+	c.snapDirty.Store(true)
 	if c.cfgPath == "" {
 		return
 	}

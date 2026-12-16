@@ -261,12 +261,16 @@ struct ObjectInfo {
 #define                             kEnableVolumeControl                 true
 #endif
 
-#ifndef kCanBeDefaultDevice
-#define                             kCanBeDefaultDevice                 true
+#ifndef kCanBeDefaultInputDevice
+#define                             kCanBeDefaultInputDevice            true
+#endif
+
+#ifndef kCanBeDefaultOutputDevice
+#define                             kCanBeDefaultOutputDevice           false
 #endif
 
 #ifndef kCanBeDefaultSystemDevice
-#define                             kCanBeDefaultSystemDevice           true
+#define                             kCanBeDefaultSystemDevice           false
 #endif
 
 static dispatch_queue_t gPlugIn_HostQueue = NULL;
@@ -2677,12 +2681,11 @@ static OSStatus	BlackHole_GetDevicePropertyData(AudioServerPlugInDriverRef inDri
             break;
 
 		case kAudioDevicePropertyDeviceCanBeDefaultDevice:
-			//	This property returns whether or not the device wants to be able to be the
-			//	default device for content. This is the device that iTunes and QuickTime
-			//	will use to play their content on and FaceTime will use as it's microhphone.
-			//	Nearly all devices should allow for this.
+			//	Allow manual selection as an input microphone, but disallow output scope as the
+			//	system default output so macOS never hijacks the user's speakers/headphones when
+			//	XiaomiMicAudio.driver loads. XiaomiMic.app targets this output device explicitly.
 			FailWithAction(inDataSize < sizeof(UInt32), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetDevicePropertyData: not enough space for the return value of kAudioDevicePropertyDeviceCanBeDefaultDevice for the device");
-			*((UInt32*)outData) = kCanBeDefaultDevice;
+			*((UInt32*)outData) = (inAddress->mScope == kAudioObjectPropertyScopeOutput) ? kCanBeDefaultOutputDevice : kCanBeDefaultInputDevice;
 			*outDataSize = sizeof(UInt32);
 			break;
 
