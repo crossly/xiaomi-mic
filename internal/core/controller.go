@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -25,10 +26,34 @@ import (
 )
 
 const (
-	voiceDrainTimeout   = 750 * time.Millisecond
-	levelEmitMinSpacing = 40 * time.Millisecond // ~25 Hz level updates
-	closeWaitTimeout    = 500 * time.Millisecond
+	voiceDrainTimeout          = 750 * time.Millisecond
+	levelEmitMinSpacing        = 40 * time.Millisecond // ~25 Hz level updates
+	closeWaitTimeout           = 500 * time.Millisecond
+	audioRefreshDebounce       = 250 * time.Millisecond
+	defaultResumeReconnectWait = 500 * time.Millisecond
+	defaultAutoDriverDelay     = 1200 * time.Millisecond
+	driverReloadPollInterval   = 250 * time.Millisecond
+	driverReloadWaitTimeout    = 8 * time.Second
+	feedbackNoticeDuration     = 4 * time.Second
 )
+
+// NoticeKind classifies transient notice banners shown in the UI.
+type NoticeKind string
+
+const (
+	NoticeInfo    NoticeKind = "info"
+	NoticeSuccess NoticeKind = "success"
+	NoticeWarning NoticeKind = "warning"
+	NoticeError   NoticeKind = "error"
+)
+
+// ButtonActivity describes a raw physical button press/release or recognized gesture trigger.
+type ButtonActivity struct {
+	Button  keymap.RemoteButton
+	Trigger config.ButtonTrigger // empty when just raw press/release, or TriggerSingle/Double/Long when fired
+	Pressed bool
+	At      time.Time
+}
 
 // Snapshot is an immutable point-in-time view of all subsystem states.
 type Snapshot struct {
@@ -40,6 +65,9 @@ type Snapshot struct {
 	HasVirtualAudioChannel bool
 	VirtualChannelKind     audio.VirtualChannelKind
 	PreferredVirtualName   string
+	BundledDriver          audio.BundledDriverInfo
+	DriverPhase            audio.DriverInstallPhase
+	DriverError            string
 	AudioLevel             audio.LevelSnapshot
 	TestTonePlaying        bool
 	HIDStatus              hid.Status
@@ -49,6 +77,7 @@ type Snapshot struct {
 	StartupError           string
 	Update                 updater.State
 	Notice                 string
+	NoticeKind             NoticeKind
 }
 
 // Clone returns a deep copy of Snapshot safe for concurrent readers.
@@ -95,6 +124,7 @@ type AudioBridge interface {
 	VolumePercent() int
 	SetLocalMonitor(enabled bool) error
 	OnLevelChange(fn func(audio.LevelSnapshot))
+	OnDevicesChange(fn func())
 	BeginVoiceSession(gen uint64)
 	EnqueueVoicePCM(gen uint64, samples []int16)
 	EndVoiceSessionDrain(gen uint64, maxWait time.Duration)
@@ -145,24 +175,41 @@ type UpdaterClient interface {
 	Install(ctx context.Context, rel updater.ReleaseInfo, onProgress func(downloaded, total int64)) error
 }
 
+// DriverInstallerClient abstracts bundled CoreAudio HAL driver detection and privileged install/uninstall.
+type DriverInstallerClient interface {
+	Detect() audio.BundledDriverInfo
+	Install(ctx context.Context, bundledPath, prompt string) error
+	Uninstall(ctx context.Context, prompt string) error
+}
+
+type noopDriverInstaller struct{}
+
+func (noopDriverInstaller) Detect() audio.BundledDriverInfo                 { return audio.BundledDriverInfo{} }
+func (noopDriverInstaller) Install(context.Context, string, string) error   { return audio.ErrBundledDriverMissing }
+func (noopDriverInstaller) Uninstall(context.Context, string) error         { return nil }
+
 // Deps supplies optional subsystem dependencies (primarily for testing).
 type Deps struct {
-	AppVersion            string
-	BLE                   BLEManager
-	Audio                 AudioBridge
-	HID                   HIDMonitor
-	Input                 InputInjector
-	Permissions           PermissionsClient
-	Startup               StartupClient
-	Updater               UpdaterClient
-	GestureClock          keymap.Clock
-	Logger                *log.Logger
-	OnDockIconChange      func(show bool)
-	OnRequestQuit         func()
-	GuidePermission       func(ctx context.Context, kind permissions.Kind, appName string) (permissions.Status, error)
-	RevealApp             func() error
-	OpenBluetoothSettings func() error
-	OpenURL               func(rawURL string) error
+	AppVersion             string
+	BLE                    BLEManager
+	Audio                  AudioBridge
+	HID                    HIDMonitor
+	Input                  InputInjector
+	Permissions            PermissionsClient
+	Startup                StartupClient
+	Updater                UpdaterClient
+	DriverInstaller        DriverInstallerClient
+	GestureClock           keymap.Clock
+	ResumeReconnectDelay   *time.Duration
+	DriverAutoInstallDelay *time.Duration
+	DriverPollInterval     *time.Duration
+	Logger                 *log.Logger
+	OnDockIconChange       func(show bool)
+	OnRequestQuit          func()
+	GuidePermission        func(ctx context.Context, kind permissions.Kind, appName string) (permissions.Status, error)
+	RevealApp              func() error
+	OpenBluetoothSettings  func() error
+	OpenURL                func(rawURL string) error
 }
 
 type realHIDMonitor struct {
@@ -227,14 +274,18 @@ type Controller struct {
 	perms   PermissionsClient
 	startup StartupClient
 	updater UpdaterClient
+	driver  DriverInstallerClient
 	gesture *keymap.GestureEngine
 
-	onDockIconChange      func(show bool)
-	onRequestQuit         func()
-	guidePermission       func(ctx context.Context, kind permissions.Kind, appName string) (permissions.Status, error)
-	revealApp             func() error
-	openBluetoothSettings func() error
-	openURL               func(rawURL string) error
+	onDockIconChange       func(show bool)
+	onRequestQuit          func()
+	guidePermission        func(ctx context.Context, kind permissions.Kind, appName string) (permissions.Status, error)
+	revealApp              func() error
+	openBluetoothSettings  func() error
+	openURL                func(rawURL string) error
+	resumeReconnectDelay   time.Duration
+	driverAutoInstallDelay time.Duration
+	driverPollInterval     time.Duration
 
 	mu                     sync.Mutex
 	started                bool
@@ -249,6 +300,11 @@ type Controller struct {
 	hasVirtualAudioChannel bool
 	virtualChannelKind     audio.VirtualChannelKind
 	preferredVirtualName   string
+	bundledDriver          audio.BundledDriverInfo
+	driverPhase            audio.DriverInstallPhase
+	driverError            string
+	driverCancel           context.CancelFunc
+	autoDriverTimer        *time.Timer
 	audioLevel             audio.LevelSnapshot
 	testTonePlaying        bool
 	hidStatus              hid.Status
@@ -262,27 +318,35 @@ type Controller struct {
 	updateCancel           context.CancelFunc
 	lastUpdateProgressEmit time.Time
 	notice                 string
+	noticeKind             NoticeKind
+	noticeGen              uint64
+	noticeTimer            *time.Timer
 
-	voiceGen uint64
-	modHeld  bool
-	modCode  uint16
-	modFlag  uint64
+	voiceGen    uint64
+	voiceActive bool
+	modHeld     bool
+	modCode     uint16
+	modFlag     uint64
 
-	lastLevelEmit time.Time
+	lastLevelEmit  time.Time
+	lastButtonMask atomic.Uint32
 
-	subMu         sync.Mutex
-	nextSubID     uint64
-	subs          map[uint64]func(Snapshot)
-	subsSnap      atomic.Pointer[[]func(Snapshot)]
-	levelSubs     map[uint64]func(audio.LevelSnapshot)
-	levelSubsSnap atomic.Pointer[[]func(audio.LevelSnapshot)]
+	subMu          sync.Mutex
+	nextSubID      uint64
+	subs           map[uint64]func(Snapshot)
+	subsSnap       atomic.Pointer[[]func(Snapshot)]
+	levelSubs      map[uint64]func(audio.LevelSnapshot)
+	levelSubsSnap  atomic.Pointer[[]func(audio.LevelSnapshot)]
+	buttonSubs     map[uint64]func(ButtonActivity)
+	buttonSubsSnap atomic.Pointer[[]func(ButtonActivity)]
 
-	actionCh   chan config.ButtonBinding
-	voiceTapCh chan string
-	permReqCh  chan struct{}
-	hidMapCh   chan struct{}
-	stopCh     chan struct{}
-	wg         sync.WaitGroup
+	actionCh       chan config.ButtonBinding
+	voiceTapCh     chan string
+	permReqCh      chan struct{}
+	hidMapCh       chan struct{}
+	audioRefreshCh chan struct{}
+	stopCh         chan struct{}
+	wg             sync.WaitGroup
 }
 
 // NewController creates a Controller backed by real macOS subsystems.
@@ -384,40 +448,77 @@ func NewControllerWithDeps(cfgPath string, deps Deps) *Controller {
 		openURLFn = updater.OpenURL
 	}
 
+	resumeDelay := defaultResumeReconnectWait
+	if deps.ResumeReconnectDelay != nil {
+		resumeDelay = *deps.ResumeReconnectDelay
+		if resumeDelay < 0 {
+			resumeDelay = 0
+		}
+	}
+
+	drv := deps.DriverInstaller
+	if drv == nil {
+		if deps.Audio != nil {
+			// Injected fake audio bridge without explicit driver installer: stay hermetic in tests.
+			drv = noopDriverInstaller{}
+		} else {
+			drv = audio.NewDriverInstaller()
+		}
+	}
+	autoDriverDelay := defaultAutoDriverDelay
+	if deps.DriverAutoInstallDelay != nil {
+		autoDriverDelay = *deps.DriverAutoInstallDelay
+		if autoDriverDelay < 0 {
+			autoDriverDelay = 0
+		}
+	}
+	driverPoll := driverReloadPollInterval
+	if deps.DriverPollInterval != nil && *deps.DriverPollInterval > 0 {
+		driverPoll = *deps.DriverPollInterval
+	}
+
 	c := &Controller{
-		cfgPath:               cfgPath,
-		logger:                logger,
-		ble:                   bleMgr,
-		audio:                 audioBr,
-		hid:                   hidMon,
-		input:                 inj,
-		perms:                 perms,
-		startup:               st,
-		updater:               upd,
-		onDockIconChange:      deps.OnDockIconChange,
-		onRequestQuit:         deps.OnRequestQuit,
-		guidePermission:       guideFn,
-		revealApp:             revealFn,
-		openBluetoothSettings: openBTSettingsFn,
-		openURL:               openURLFn,
-		cfg:                   cfg,
-		cfgSnap:               cloneConfig(cfg),
-		cfgLoadFailed:         cfgLoadFailed,
-		remote:                bleMgr.State().Clone(),
-		hidStatus:             hidMon.Status(),
-		startupState:          startup.StateNotRegistered,
+		cfgPath:                cfgPath,
+		logger:                 logger,
+		ble:                    bleMgr,
+		audio:                  audioBr,
+		hid:                    hidMon,
+		input:                  inj,
+		perms:                  perms,
+		startup:                st,
+		updater:                upd,
+		driver:                 drv,
+		onDockIconChange:       deps.OnDockIconChange,
+		onRequestQuit:          deps.OnRequestQuit,
+		guidePermission:        guideFn,
+		revealApp:              revealFn,
+		openBluetoothSettings:  openBTSettingsFn,
+		openURL:                openURLFn,
+		resumeReconnectDelay:   resumeDelay,
+		driverAutoInstallDelay: autoDriverDelay,
+		driverPollInterval:     driverPoll,
+		cfg:                    cfg,
+		cfgSnap:                cloneConfig(cfg),
+		cfgLoadFailed:          cfgLoadFailed,
+		remote:                 bleMgr.State().Clone(),
+		hidStatus:              hidMon.Status(),
+		startupState:           startup.StateNotRegistered,
+		bundledDriver:          drv.Detect(),
+		driverPhase:            audio.DriverPhaseIdle,
 		updateState: updater.State{
 			Status:         updater.StatusIdle,
 			CurrentVersion: upd.CurrentVersion(),
 			CanSelfUpdate:  upd.CanSelfUpdate(),
 		},
-		subs:             make(map[uint64]func(Snapshot)),
-		levelSubs:        make(map[uint64]func(audio.LevelSnapshot)),
-		actionCh:         make(chan config.ButtonBinding, 32),
-		voiceTapCh:       make(chan string, 16),
-		permReqCh:        make(chan struct{}, 1),
-		hidMapCh:         make(chan struct{}, 1),
-		stopCh:           make(chan struct{}),
+		subs:           make(map[uint64]func(Snapshot)),
+		levelSubs:      make(map[uint64]func(audio.LevelSnapshot)),
+		buttonSubs:     make(map[uint64]func(ButtonActivity)),
+		actionCh:       make(chan config.ButtonBinding, 32),
+		voiceTapCh:     make(chan string, 16),
+		permReqCh:      make(chan struct{}, 1),
+		hidMapCh:       make(chan struct{}, 1),
+		audioRefreshCh: make(chan struct{}, 1),
+		stopCh:         make(chan struct{}),
 	}
 
 	c.gesture = keymap.NewGestureEngine(
@@ -439,6 +540,7 @@ func (c *Controller) SetOnDockIconChange(fn func(show bool)) {
 
 func (c *Controller) wireCallbacks() {
 	c.audio.OnLevelChange(c.handleAudioLevel)
+	c.audio.OnDevicesChange(c.requestAudioRefresh)
 	c.ble.UpdateCallbacks(ble.Callbacks{
 		OnStateChange: c.handleBLEStateChange,
 		OnVoiceStart:  c.handleVoiceStart,
@@ -503,6 +605,8 @@ func (c *Controller) Start() error {
 		c.logger.Printf("audio local monitor warning: %v", err)
 	}
 
+	drvInfo := c.driver.Detect()
+
 	c.mu.Lock()
 	c.cfg = cfg
 	c.cfgSnap = cloneConfig(cfg)
@@ -512,8 +616,11 @@ func (c *Controller) Start() error {
 	}
 	c.permSnap = permSnap
 	c.startupState = stState
+	c.bundledDriver = drvInfo
 	c.setAudioDevicesLocked(devices)
 	c.selectedAudioUID = selectedUID
+	shouldAutoInstallDriver := !c.hasVirtualAudioChannel && c.bundledDriver.BundledAvailable && !cfg.VirtualDriverAutoInstallDismissed
+	autoDelay := c.driverAutoInstallDelay
 	c.gesture.SetBindings(cfg.ButtonBindings)
 	dockHook := c.onDockIconChange
 	showDock := cfg.ShowDockIcon
@@ -536,11 +643,12 @@ func (c *Controller) Start() error {
 	}
 	c.ble.SetAutoReconnect(cfg.AutoReconnect)
 
-	c.wg.Add(4)
+	c.wg.Add(5)
 	go c.actionWorker()
 	go c.voiceTapWorker()
 	go c.permWorker()
 	go c.hidMapWorker()
+	go c.audioRefreshWorker()
 
 	if err := c.hid.Start(); err != nil {
 		c.logger.Printf("hid monitor start warning: %v", err)
@@ -563,6 +671,16 @@ func (c *Controller) Start() error {
 	}
 
 	c.emitSnapshot()
+
+	if shouldAutoInstallDriver {
+		c.mu.Lock()
+		if !c.closed {
+			c.autoDriverTimer = time.AfterFunc(autoDelay, func() {
+				_ = c.startVirtualAudioDriverInstall(true)
+			})
+		}
+		c.mu.Unlock()
+	}
 	return nil
 }
 
@@ -574,6 +692,9 @@ func (c *Controller) Close() error {
 		return nil
 	}
 	c.closed = true
+	c.noticeGen++
+	c.stopNoticeTimerLocked()
+	c.voiceActive = false
 	held := c.modHeld
 	modCode := c.modCode
 	modFlag := c.modFlag
@@ -584,6 +705,12 @@ func (c *Controller) Close() error {
 	c.guideGen++
 	updateCancel := c.updateCancel
 	c.updateCancel = nil
+	driverCancel := c.driverCancel
+	c.driverCancel = nil
+	if c.autoDriverTimer != nil {
+		c.autoDriverTimer.Stop()
+		c.autoDriverTimer = nil
+	}
 	cfgSnapshot := cloneConfig(c.cfg)
 	cfgPath := c.cfgPath
 	shouldSave := cfgPath != "" && !c.cfgLoadFailed && c.cfgDirty
@@ -595,6 +722,9 @@ func (c *Controller) Close() error {
 	}
 	if updateCancel != nil {
 		updateCancel()
+	}
+	if driverCancel != nil {
+		driverCancel()
 	}
 	close(c.stopCh)
 
@@ -651,6 +781,9 @@ func (c *Controller) snapshotLocked() Snapshot {
 		HasVirtualAudioChannel: c.hasVirtualAudioChannel,
 		VirtualChannelKind:     c.virtualChannelKind,
 		PreferredVirtualName:   c.preferredVirtualName,
+		BundledDriver:          c.bundledDriver,
+		DriverPhase:            c.driverPhase,
+		DriverError:            c.driverError,
 		AudioLevel:             c.audioLevel,
 		TestTonePlaying:        c.testTonePlaying,
 		HIDStatus:              c.hidStatus,
@@ -660,6 +793,7 @@ func (c *Controller) snapshotLocked() Snapshot {
 		StartupError:           c.startupError,
 		Update:                 c.updateState.Clone(),
 		Notice:                 c.notice,
+		NoticeKind:             c.noticeKind,
 	}
 }
 
@@ -703,6 +837,26 @@ func (c *Controller) SubscribeLevel(fn func(audio.LevelSnapshot)) (unsubscribe f
 	}
 }
 
+// SubscribeButtonActivity registers a listener for live remote button press/release and gesture triggers.
+func (c *Controller) SubscribeButtonActivity(fn func(ButtonActivity)) (unsubscribe func()) {
+	if fn == nil {
+		return func() {}
+	}
+	c.subMu.Lock()
+	c.nextSubID++
+	id := c.nextSubID
+	c.buttonSubs[id] = fn
+	c.rebuildButtonSubsSnapLocked()
+	c.subMu.Unlock()
+
+	return func() {
+		c.subMu.Lock()
+		delete(c.buttonSubs, id)
+		c.rebuildButtonSubsSnapLocked()
+		c.subMu.Unlock()
+	}
+}
+
 func (c *Controller) rebuildSubsSnapLocked() {
 	if len(c.subs) == 0 {
 		c.subsSnap.Store(nil)
@@ -727,6 +881,19 @@ func (c *Controller) rebuildLevelSubsSnapLocked() {
 	c.levelSubsSnap.Store(&s)
 }
 
+func (c *Controller) rebuildButtonSubsSnapLocked() {
+	if len(c.buttonSubs) == 0 {
+		c.buttonSubsSnap.Store(nil)
+		c.lastButtonMask.Store(0)
+		return
+	}
+	s := make([]func(ButtonActivity), 0, len(c.buttonSubs))
+	for _, fn := range c.buttonSubs {
+		s = append(s, fn)
+	}
+	c.buttonSubsSnap.Store(&s)
+}
+
 func (c *Controller) emitSnapshot() {
 	ptr := c.subsSnap.Load()
 	if ptr == nil {
@@ -749,28 +916,92 @@ func (c *Controller) emitLevel(lvl audio.LevelSnapshot) {
 	}
 }
 
+func (c *Controller) emitButtonActivity(act ButtonActivity) {
+	ptr := c.buttonSubsSnap.Load()
+	if ptr == nil {
+		return
+	}
+	for _, fn := range *ptr {
+		fn(act)
+	}
+}
+
 // ClearNotice clears any transient notice banner.
 func (c *Controller) ClearNotice() {
 	c.mu.Lock()
 	if c.notice == "" {
+		c.clearNoticeLocked()
 		c.mu.Unlock()
 		return
 	}
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.mu.Unlock()
 	c.emitSnapshot()
 }
 
-// SetNotice displays a transient notice banner message in the UI.
+// SetNotice displays a transient info notice banner message in the UI.
 func (c *Controller) SetNotice(msg string) {
-	c.setNotice(msg)
+	c.SetNoticeWithKind(NoticeInfo, msg, 0)
+}
+
+// SetNoticeWithKind displays a typed notice banner with optional auto-dismiss duration.
+func (c *Controller) SetNoticeWithKind(kind NoticeKind, msg string, autoDismiss time.Duration) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.setNoticeLocked(kind, msg, autoDismiss)
+	c.mu.Unlock()
+	c.emitSnapshot()
 }
 
 func (c *Controller) setNotice(msg string) {
-	c.mu.Lock()
+	c.SetNoticeWithKind(NoticeError, msg, 0)
+}
+
+func (c *Controller) stopNoticeTimerLocked() {
+	if c.noticeTimer != nil {
+		c.noticeTimer.Stop()
+		c.noticeTimer = nil
+	}
+}
+
+func (c *Controller) clearNoticeLocked() {
+	c.noticeGen++
+	c.stopNoticeTimerLocked()
+	c.notice = ""
+	c.noticeKind = ""
+}
+
+func (c *Controller) setNoticeLocked(kind NoticeKind, msg string, autoDismiss time.Duration) {
+	c.noticeGen++
+	c.stopNoticeTimerLocked()
+	if msg == "" {
+		c.notice = ""
+		c.noticeKind = ""
+		return
+	}
+	if kind == "" {
+		kind = NoticeInfo
+	}
 	c.notice = msg
-	c.mu.Unlock()
-	c.emitSnapshot()
+	c.noticeKind = kind
+	if autoDismiss > 0 && !c.closed {
+		gen := c.noticeGen
+		c.noticeTimer = time.AfterFunc(autoDismiss, func() {
+			c.mu.Lock()
+			if c.closed || c.noticeGen != gen {
+				c.mu.Unlock()
+				return
+			}
+			c.notice = ""
+			c.noticeKind = ""
+			c.noticeTimer = nil
+			c.mu.Unlock()
+			c.emitSnapshot()
+		})
+	}
 }
 
 // StartScan begins scanning for nearby Xiaomi BLE remotes.
@@ -832,7 +1063,7 @@ func (c *Controller) ForgetRemote() error {
 	c.mu.Lock()
 	c.cfg.SavedRemote = nil
 	lang := i18n.Resolve(c.cfg.Language)
-	c.notice = i18n.T(lang, "settings.forget_remote_done")
+	c.setNoticeLocked(NoticeSuccess, i18n.T(lang, "settings.forget_remote_done"), feedbackNoticeDuration)
 	c.saveConfigLocked()
 	c.mu.Unlock()
 
@@ -857,14 +1088,31 @@ func (c *Controller) RefreshAudioDevices() error {
 		return err
 	}
 
+	curSelected := c.audio.SelectedDevice()
+	drvInfo := c.driver.Detect()
+
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	prevHasVirtual := c.hasVirtualAudioChannel
+	c.bundledDriver = drvInfo
 	c.setAudioDevicesLocked(devices)
+	nowHasVirtual := c.hasVirtualAudioChannel
 	curUID := c.selectedAudioUID
 	if curUID == "" {
 		curUID = c.cfg.SelectedAudioDeviceUID
 	}
 	targetUID := pickAudioDeviceUID(curUID, devices)
-	needSelect := targetUID != "" && (targetUID != curUID || c.audio.SelectedDevice() == nil)
+	if !prevHasVirtual && nowHasVirtual {
+		if curDev, ok := findDeviceByUID(devices, curUID); !ok || !curDev.IsVirtual {
+			if pref := audio.FindPreferredVirtualDevice(devices); pref != nil {
+				targetUID = pref.UID
+			}
+		}
+	}
+	needSelect := targetUID != "" && (targetUID != curUID || curSelected == nil || curSelected.UID != targetUID)
 	c.mu.Unlock()
 
 	if needSelect {
@@ -899,12 +1147,249 @@ func (c *Controller) SelectAudioDevice(uid string) error {
 	c.mu.Lock()
 	c.selectedAudioUID = uid
 	c.cfg.SelectedAudioDeviceUID = uid
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	c.mu.Unlock()
 
 	c.emitSnapshot()
 	return nil
+}
+
+// InstallVirtualAudioDriver installs the bundled XiaomiMicAudio.driver via macOS privilege
+// elevation, reloads coreaudiod, and automatically selects XiaomiMic 2ch once available.
+func (c *Controller) InstallVirtualAudioDriver() error {
+	return c.startVirtualAudioDriverInstall(false)
+}
+
+func (c *Controller) startVirtualAudioDriverInstall(auto bool) error {
+	drvInfo := c.driver.Detect()
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return errors.New("core: controller is closed")
+	}
+	c.bundledDriver.BundledPath = drvInfo.BundledPath
+	c.bundledDriver.InstalledPath = drvInfo.InstalledPath
+	c.bundledDriver.BundledAvailable = drvInfo.BundledAvailable
+	c.bundledDriver.InstalledOnDisk = drvInfo.InstalledOnDisk
+
+	if auto && (c.hasVirtualAudioChannel || c.cfg.VirtualDriverAutoInstallDismissed) {
+		c.mu.Unlock()
+		return nil
+	}
+	if !drvInfo.BundledAvailable {
+		c.mu.Unlock()
+		if !auto {
+			c.setNotice(audio.ErrBundledDriverMissing.Error())
+		}
+		return audio.ErrBundledDriverMissing
+	}
+	if c.driverPhase == audio.DriverPhaseInstalling || c.driverPhase == audio.DriverPhaseUninstalling {
+		c.mu.Unlock()
+		return nil
+	}
+	if c.autoDriverTimer != nil {
+		c.autoDriverTimer.Stop()
+		c.autoDriverTimer = nil
+	}
+	if !auto && c.cfg.VirtualDriverAutoInstallDismissed {
+		c.cfg.VirtualDriverAutoInstallDismissed = false
+		c.saveConfigLocked()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	c.driverCancel = cancel
+	c.driverPhase = audio.DriverPhaseInstalling
+	c.driverError = ""
+	lang := i18n.Resolve(c.cfg.Language)
+	bundledPath := drvInfo.BundledPath
+	pollInterval := c.driverPollInterval
+	c.mu.Unlock()
+
+	c.emitSnapshot()
+
+	prompt := i18n.T(lang, "audio.driver.install_prompt")
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		defer cancel()
+
+		err := c.driver.Install(ctx, bundledPath, prompt)
+		if err != nil {
+			c.mu.Lock()
+			c.driverCancel = nil
+			if c.closed {
+				c.mu.Unlock()
+				return
+			}
+			if errors.Is(err, audio.ErrDriverInstallCanceled) {
+				c.driverPhase = audio.DriverPhaseIdle
+				c.driverError = ""
+				if auto && !c.cfg.VirtualDriverAutoInstallDismissed {
+					c.cfg.VirtualDriverAutoInstallDismissed = true
+					c.saveConfigLocked()
+				}
+				c.mu.Unlock()
+				c.emitSnapshot()
+				return
+			}
+			c.driverPhase = audio.DriverPhaseError
+			c.driverError = err.Error()
+			c.setNoticeLocked(NoticeError, i18n.Tf(i18n.Resolve(c.cfg.Language), "audio.driver.install_failed", err.Error()), 0)
+			c.mu.Unlock()
+			c.emitSnapshot()
+			return
+		}
+
+		// Wait for coreaudiod to finish reloading and expose XiaomiMic 2ch.
+		foundUID := c.waitForXiaomiMicAudioDevice(ctx, pollInterval, true)
+		_ = c.RefreshAudioDevices()
+		if foundUID != "" {
+			_ = c.SelectAudioDevice(foundUID)
+		}
+
+		afterInfo := c.driver.Detect()
+		c.mu.Lock()
+		c.driverCancel = nil
+		if c.closed {
+			c.mu.Unlock()
+			return
+		}
+		c.bundledDriver.BundledPath = afterInfo.BundledPath
+		c.bundledDriver.InstalledPath = afterInfo.InstalledPath
+		c.bundledDriver.BundledAvailable = afterInfo.BundledAvailable
+		c.bundledDriver.InstalledOnDisk = afterInfo.InstalledOnDisk
+		c.driverPhase = audio.DriverPhaseInstalled
+		c.driverError = ""
+		resolvedLang := i18n.Resolve(c.cfg.Language)
+		if foundUID != "" {
+			c.setNoticeLocked(NoticeSuccess, i18n.T(resolvedLang, "audio.driver.install_done_active"), feedbackNoticeDuration)
+		} else {
+			c.setNoticeLocked(NoticeSuccess, i18n.T(resolvedLang, "audio.driver.install_done_reload"), feedbackNoticeDuration)
+		}
+		c.mu.Unlock()
+		c.emitSnapshot()
+	}()
+	return nil
+}
+
+// UninstallVirtualAudioDriver removes the bundled XiaomiMicAudio.driver from /Library/Audio/Plug-Ins/HAL
+// and reloads coreaudiod so audio routing falls back cleanly.
+func (c *Controller) UninstallVirtualAudioDriver() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return errors.New("core: controller is closed")
+	}
+	if c.driverPhase == audio.DriverPhaseInstalling || c.driverPhase == audio.DriverPhaseUninstalling {
+		c.mu.Unlock()
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	c.driverCancel = cancel
+	c.driverPhase = audio.DriverPhaseUninstalling
+	c.driverError = ""
+	lang := i18n.Resolve(c.cfg.Language)
+	pollInterval := c.driverPollInterval
+	c.mu.Unlock()
+
+	c.emitSnapshot()
+
+	prompt := i18n.T(lang, "audio.driver.uninstall_prompt")
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		defer cancel()
+
+		err := c.driver.Uninstall(ctx, prompt)
+		if err != nil {
+			c.mu.Lock()
+			c.driverCancel = nil
+			if c.closed {
+				c.mu.Unlock()
+				return
+			}
+			if errors.Is(err, audio.ErrDriverInstallCanceled) {
+				c.driverPhase = audio.DriverPhaseIdle
+				c.driverError = ""
+				c.mu.Unlock()
+				c.emitSnapshot()
+				return
+			}
+			c.driverPhase = audio.DriverPhaseError
+			c.driverError = err.Error()
+			c.setNoticeLocked(NoticeError, i18n.Tf(i18n.Resolve(c.cfg.Language), "audio.driver.uninstall_failed", err.Error()), 0)
+			c.mu.Unlock()
+			c.emitSnapshot()
+			return
+		}
+
+		c.waitForXiaomiMicAudioDevice(ctx, pollInterval, false)
+		_ = c.RefreshAudioDevices()
+
+		afterInfo := c.driver.Detect()
+		c.mu.Lock()
+		c.driverCancel = nil
+		if c.closed {
+			c.mu.Unlock()
+			return
+		}
+		c.bundledDriver.BundledPath = afterInfo.BundledPath
+		c.bundledDriver.InstalledPath = afterInfo.InstalledPath
+		c.bundledDriver.BundledAvailable = afterInfo.BundledAvailable
+		c.bundledDriver.InstalledOnDisk = afterInfo.InstalledOnDisk
+		c.driverPhase = audio.DriverPhaseIdle
+		c.driverError = ""
+		c.cfg.VirtualDriverAutoInstallDismissed = true
+		c.saveConfigLocked()
+		c.setNoticeLocked(NoticeSuccess, i18n.T(i18n.Resolve(c.cfg.Language), "audio.driver.uninstall_done"), feedbackNoticeDuration)
+		c.mu.Unlock()
+		c.emitSnapshot()
+	}()
+	return nil
+}
+
+func (c *Controller) waitForXiaomiMicAudioDevice(ctx context.Context, pollInterval time.Duration, wantPresent bool) string {
+	if pollInterval <= 0 {
+		pollInterval = driverReloadPollInterval
+	}
+	deadline := time.NewTimer(driverReloadWaitTimeout)
+	defer deadline.Stop()
+
+	check := func() (string, bool) {
+		devices, err := c.audio.ListDevices()
+		if err != nil {
+			return "", false
+		}
+		for _, d := range devices {
+			if d.ChannelKind == audio.ChannelXiaomiMic2ch || strings.EqualFold(d.UID, audio.XiaomiMicDriverUID) {
+				return d.UID, true
+			}
+		}
+		return "", false
+	}
+
+	if uid, present := check(); present == wantPresent {
+		return uid
+	}
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-c.stopCh:
+			return ""
+		case <-deadline.C:
+			uid, _ := check()
+			return uid
+		case <-ticker.C:
+			if uid, present := check(); present == wantPresent {
+				return uid
+			}
+		}
+	}
 }
 
 // SetVolumePercent updates output gain [0, 1000] and persists config.
@@ -929,7 +1414,7 @@ func (c *Controller) SetLocalMonitor(enabled bool) error {
 
 	c.mu.Lock()
 	c.cfg.LocalMonitorEnabled = enabled
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	c.mu.Unlock()
 
@@ -943,7 +1428,7 @@ func (c *Controller) ToggleTestTone() error {
 		c.audio.StopTestTone()
 		c.mu.Lock()
 		c.testTonePlaying = false
-		c.notice = ""
+		c.clearNoticeLocked()
 		c.mu.Unlock()
 		c.emitSnapshot()
 		return nil
@@ -955,7 +1440,7 @@ func (c *Controller) ToggleTestTone() error {
 	}
 	c.mu.Lock()
 	c.testTonePlaying = true
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.mu.Unlock()
 	c.emitSnapshot()
 	return nil
@@ -966,7 +1451,7 @@ func (c *Controller) SetVoiceKeyMode(mode config.VoiceKeyMode) error {
 	c.mu.Lock()
 	c.cfg.VoiceKeyMode = mode
 	c.cfg.Clamp()
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	c.mu.Unlock()
 
@@ -979,7 +1464,7 @@ func (c *Controller) SetVoiceKeyMode(mode config.VoiceKeyMode) error {
 func (c *Controller) SetVoiceFnTapMode(enabled bool) error {
 	c.mu.Lock()
 	c.cfg.VoiceFnTapMode = enabled
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	c.mu.Unlock()
 
@@ -992,11 +1477,12 @@ func (c *Controller) SetVoiceFnTapMode(enabled bool) error {
 func (c *Controller) SetCustomMappingEnabled(enabled bool) {
 	c.mu.Lock()
 	c.cfg.CustomMappingEnabled = enabled
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	c.mu.Unlock()
 
 	if !enabled {
+		c.lastButtonMask.Store(0)
 		c.gesture.Reset()
 	}
 	_ = c.applyVoiceKeyMapping()
@@ -1023,7 +1509,7 @@ func (c *Controller) SetButtonBinding(button string, trigger config.ButtonTrigge
 		perBtn[trigger] = cloneBinding(binding)
 	}
 	bindingsCopy := cloneBindings(c.cfg.ButtonBindings)
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	c.mu.Unlock()
 
@@ -1036,10 +1522,11 @@ func (c *Controller) ResetKeyBindings() {
 	c.mu.Lock()
 	c.cfg.ResetBindings()
 	bindingsCopy := cloneBindings(c.cfg.ButtonBindings)
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	c.mu.Unlock()
 
+	c.lastButtonMask.Store(0)
 	c.gesture.Reset()
 	c.gesture.SetBindings(bindingsCopy)
 	c.emitSnapshot()
@@ -1108,7 +1595,7 @@ func (c *Controller) GuidePermission(kind permissions.Kind) {
 	c.guideCancel = cancel
 	k := kind
 	c.guidingPerm = &k
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.mu.Unlock()
 
 	if prevCancel != nil {
@@ -1168,7 +1655,7 @@ func (c *Controller) GuidePermission(kind permissions.Kind) {
 			c.guidingPerm = nil
 			c.guideCancel = nil
 			if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				c.notice = err.Error()
+				c.setNoticeLocked(NoticeError, err.Error(), 0)
 			}
 		}
 		autoReconn := c.cfg.AutoReconnect
@@ -1229,7 +1716,7 @@ func (c *Controller) SetLanguage(lang i18n.Lang) {
 	c.mu.Lock()
 	c.cfg.Language = lang
 	c.cfg.Clamp()
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	resolved := i18n.Resolve(c.cfg.Language)
 	c.mu.Unlock()
@@ -1245,12 +1732,12 @@ func (c *Controller) SetLaunchAtLogin(enabled bool) error {
 	c.startupState = st
 	if err != nil {
 		c.startupError = err.Error()
-		c.notice = err.Error()
+		c.setNoticeLocked(NoticeError, err.Error(), 0)
 		// Keep requested preference synced if unbundled or requires approval.
 		c.cfg.LaunchAtLogin = enabled
 	} else {
 		c.startupError = ""
-		c.notice = ""
+		c.clearNoticeLocked()
 		c.cfg.LaunchAtLogin = st.IsEnabled() || (enabled && st.NeedsApproval())
 	}
 	c.saveConfigLocked()
@@ -1273,7 +1760,7 @@ func (c *Controller) OpenLoginItemsSettings() error {
 func (c *Controller) SetShowDockIcon(show bool) {
 	c.mu.Lock()
 	c.cfg.ShowDockIcon = show
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	hook := c.onDockIconChange
 	c.mu.Unlock()
@@ -1288,7 +1775,7 @@ func (c *Controller) SetShowDockIcon(show bool) {
 func (c *Controller) SetOpenPanelAtLaunch(open bool) {
 	c.mu.Lock()
 	c.cfg.OpenPanelAtLaunch = open
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	c.mu.Unlock()
 	c.emitSnapshot()
@@ -1299,7 +1786,7 @@ func (c *Controller) SetAutoReconnect(auto bool) {
 	c.ble.SetAutoReconnect(auto)
 	c.mu.Lock()
 	c.cfg.AutoReconnect = auto
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	c.mu.Unlock()
 	c.emitSnapshot()
@@ -1324,7 +1811,7 @@ func (c *Controller) CheckForUpdates(silent bool) {
 	if !silent {
 		c.updateState.Status = updater.StatusChecking
 		c.updateState.Error = ""
-		c.notice = ""
+		c.clearNoticeLocked()
 	}
 	c.mu.Unlock()
 
@@ -1402,7 +1889,7 @@ func (c *Controller) InstallUpdate() error {
 	c.updateState.TotalBytes = rel.AssetSize
 	c.updateState.Error = ""
 	c.lastUpdateProgressEmit = time.Time{}
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.mu.Unlock()
 
 	c.emitSnapshot()
@@ -1422,7 +1909,7 @@ func (c *Controller) InstallUpdate() error {
 				}
 			}
 			c.mu.Lock()
-			if c.closed {
+			if c.closed || c.updateState.Status != updater.StatusDownloading {
 				c.mu.Unlock()
 				return
 			}
@@ -1448,9 +1935,19 @@ func (c *Controller) InstallUpdate() error {
 			return
 		}
 		if err != nil {
+			if errors.Is(err, context.Canceled) || c.updateState.Status == updater.StatusAvailable {
+				if c.updateState.Status != updater.StatusAvailable {
+					c.updateState.Status = updater.StatusAvailable
+					c.updateState.Progress = 0
+					c.updateState.DownloadedBytes = 0
+					c.updateState.Error = ""
+				}
+				c.mu.Unlock()
+				return
+			}
 			c.updateState.Status = updater.StatusError
 			c.updateState.Error = err.Error()
-			c.notice = err.Error()
+			c.setNoticeLocked(NoticeError, err.Error(), 0)
 			c.mu.Unlock()
 			c.emitSnapshot()
 			return
@@ -1465,6 +1962,53 @@ func (c *Controller) InstallUpdate() error {
 			quitHook()
 		}
 	}()
+	return nil
+}
+
+// CancelUpdate cancels an active update download and resets state back to StatusAvailable.
+func (c *Controller) CancelUpdate() {
+	c.mu.Lock()
+	if c.closed || c.updateState.Status != updater.StatusDownloading {
+		c.mu.Unlock()
+		return
+	}
+	cancel := c.updateCancel
+	c.updateCancel = nil
+	c.updateState.Status = updater.StatusAvailable
+	c.updateState.Progress = 0
+	c.updateState.DownloadedBytes = 0
+	c.updateState.Error = ""
+	c.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	c.emitSnapshot()
+}
+
+// OpenURL validates that rawURL uses the https:// scheme and opens it in the default browser.
+func (c *Controller) OpenURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	parsed, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" {
+		err := fmt.Errorf("core: refusing to open non-https URL %q", rawURL)
+		c.setNotice(err.Error())
+		return err
+	}
+
+	c.mu.Lock()
+	openFn := c.openURL
+	c.mu.Unlock()
+
+	if openFn == nil {
+		err := errors.New("core: open URL handler unavailable")
+		c.setNotice(err.Error())
+		return err
+	}
+	if err := openFn(trimmed); err != nil {
+		c.setNotice(err.Error())
+		return err
+	}
 	return nil
 }
 
@@ -1521,7 +2065,7 @@ func (c *Controller) ResetAllSettings() error {
 	c.setAudioDevicesLocked(devices)
 	c.selectedAudioUID = selectedUID
 	c.testTonePlaying = false
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.saveConfigLocked()
 	hook := c.onDockIconChange
 	resolved := i18n.Resolve(def.Language)
@@ -1538,6 +2082,101 @@ func (c *Controller) ResetAllSettings() error {
 	}
 	c.emitSnapshot()
 	return nil
+}
+
+// HandleSystemSuspend safely tears down transient playback, held modifiers, and
+// active gesture timers before macOS enters sleep.
+func (c *Controller) HandleSystemSuspend() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	var stateChanged bool
+	if c.testTonePlaying {
+		c.testTonePlaying = false
+		stateChanged = true
+	}
+	var releaseMod bool
+	var modCode uint16
+	var modFlag uint64
+	if c.modHeld {
+		releaseMod = true
+		modCode = c.modCode
+		modFlag = c.modFlag
+		c.modHeld = false
+		stateChanged = true
+	}
+	var stopVoiceGen uint64
+	if c.voiceActive {
+		stopVoiceGen = c.voiceGen
+		c.voiceGen++
+		c.voiceActive = false
+		stateChanged = true
+	}
+	c.mu.Unlock()
+
+	if c.audio.IsTestTonePlaying() {
+		c.audio.StopTestTone()
+		stateChanged = true
+	}
+	if releaseMod {
+		_ = c.input.SendModifierState(modCode, modFlag, false)
+	}
+	if stopVoiceGen != 0 {
+		c.audio.ForceStopVoiceSession(stopVoiceGen)
+	}
+	c.lastButtonMask.Store(0)
+	c.gesture.Reset()
+
+	if stateChanged {
+		c.emitSnapshot()
+	}
+}
+
+// HandleSystemResume refreshes permissions, audio devices, HID remapping, and
+// triggers BLE reconnection (after a short CoreBluetooth wake grace period) on wake.
+func (c *Controller) HandleSystemResume() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	needReconnect := c.cfg.AutoReconnect && !c.remote.Connected
+	delay := c.resumeReconnectDelay
+	c.mu.Unlock()
+
+	c.RequestRefreshPermissions()
+	c.requestAudioRefresh()
+	c.requestHIDMapApply()
+
+	if needReconnect {
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			if delay > 0 {
+				timer := time.NewTimer(delay)
+				defer timer.Stop()
+				select {
+				case <-c.stopCh:
+					return
+				case <-timer.C:
+				}
+			} else {
+				select {
+				case <-c.stopCh:
+					return
+				default:
+				}
+			}
+			c.mu.Lock()
+			stillNeeded := !c.closed && c.cfg.AutoReconnect && !c.remote.Connected
+			c.mu.Unlock()
+			if stillNeeded {
+				_ = c.ble.ReconnectNow()
+			}
+		}()
+	}
 }
 
 func (c *Controller) handleBLEStateChange(st ble.DeviceState) {
@@ -1588,6 +2227,7 @@ func (c *Controller) handleVoiceStart(gen uint64) {
 
 	c.mu.Lock()
 	c.voiceGen = gen
+	c.voiceActive = true
 	mode := c.cfg.VoiceKeyMode
 	fnTap := c.cfg.VoiceFnTapMode
 
@@ -1656,6 +2296,7 @@ func (c *Controller) finishVoiceTrigger(gen uint64) {
 		c.mu.Unlock()
 		return
 	}
+	c.voiceActive = false
 	mode := c.cfg.VoiceKeyMode
 	fnTap := c.cfg.VoiceFnTapMode
 
@@ -1708,11 +2349,48 @@ func (c *Controller) handleAudioLevel(lvl audio.LevelSnapshot) {
 }
 
 func (c *Controller) handleHIDReport(usages []uint16) {
-	c.mu.Lock()
-	enabled := c.cfg.CustomMappingEnabled && c.permSnap.CanMapButtons()
-	c.mu.Unlock()
-	if !enabled {
-		return
+	hasBtnSubs := c.buttonSubsSnap.Load() != nil
+	if hasBtnSubs {
+		mask := keymap.UsagesToMask(usages)
+		c.mu.Lock()
+		enabled := c.cfg.CustomMappingEnabled && c.permSnap.CanMapButtons()
+		prev := uint16(c.lastButtonMask.Load())
+		toRelease := prev &^ mask
+		toPress := mask &^ prev
+		c.lastButtonMask.Store(uint32(mask))
+		c.mu.Unlock()
+
+		if toRelease != 0 || toPress != 0 {
+			now := time.Now()
+			for i := 0; i < keymap.ButtonCount; i++ {
+				if toRelease&(uint16(1)<<uint(i)) != 0 {
+					c.emitButtonActivity(ButtonActivity{
+						Button:  keymap.ButtonByIndex(i),
+						Pressed: false,
+						At:      now,
+					})
+				}
+			}
+			for i := 0; i < keymap.ButtonCount; i++ {
+				if toPress&(uint16(1)<<uint(i)) != 0 {
+					c.emitButtonActivity(ButtonActivity{
+						Button:  keymap.ButtonByIndex(i),
+						Pressed: true,
+						At:      now,
+					})
+				}
+			}
+		}
+		if !enabled {
+			return
+		}
+	} else {
+		c.mu.Lock()
+		enabled := c.cfg.CustomMappingEnabled && c.permSnap.CanMapButtons()
+		c.mu.Unlock()
+		if !enabled {
+			return
+		}
 	}
 
 	c.gesture.HandleHIDUsages(usages)
@@ -1746,6 +2424,19 @@ func (c *Controller) handleGestureEvent(ev keymap.GestureEvent) {
 	}
 	binding = cloneBinding(binding)
 	c.mu.Unlock()
+
+	if c.buttonSubsSnap.Load() != nil {
+		var pressed bool
+		if idx := keymap.ButtonIndex(ev.Button); idx >= 0 {
+			pressed = (uint16(c.lastButtonMask.Load()) & (uint16(1) << uint(idx))) != 0
+		}
+		c.emitButtonActivity(ButtonActivity{
+			Button:  ev.Button,
+			Trigger: ev.Trigger,
+			Pressed: pressed,
+			At:      time.Now(),
+		})
+	}
 
 	select {
 	case c.actionCh <- binding:
@@ -1852,6 +2543,53 @@ func (c *Controller) hidMapWorker() {
 	}
 }
 
+func (c *Controller) audioRefreshWorker() {
+	defer c.wg.Done()
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case <-c.audioRefreshCh:
+			if timer == nil {
+				timer = time.NewTimer(audioRefreshDebounce)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(audioRefreshDebounce)
+			}
+			timerC = timer.C
+		case <-timerC:
+			timerC = nil
+			c.mu.Lock()
+			closed := c.closed
+			c.mu.Unlock()
+			if closed {
+				return
+			}
+			_ = c.RefreshAudioDevices()
+		}
+	}
+}
+
+func (c *Controller) requestAudioRefresh() {
+	select {
+	case c.audioRefreshCh <- struct{}{}:
+	default:
+	}
+}
+
 func (c *Controller) requestHIDMapApply() {
 	select {
 	case c.hidMapCh <- struct{}{}:
@@ -1873,7 +2611,7 @@ func (c *Controller) applyVoiceKeyMapping() error {
 	c.hidStatus = c.hid.Status()
 	if err != nil {
 		if (hidConnected || bleConnected) && !strings.Contains(err.Error(), "no matching Xiaomi HID service found") {
-			c.notice = fmt.Sprintf("HID voice remap: %v", err)
+			c.setNoticeLocked(NoticeError, fmt.Sprintf("HID voice remap: %v", err), 0)
 		}
 	}
 	c.mu.Unlock()
@@ -1898,11 +2636,19 @@ func (c *Controller) setAudioDevicesLocked(devices []audio.DeviceInfo) {
 		c.virtualChannelKind = audio.ChannelNone
 		c.preferredVirtualName = ""
 	}
+	activeXiaomiMic := false
+	for _, d := range c.audioDevices {
+		if d.ChannelKind == audio.ChannelXiaomiMic2ch || strings.EqualFold(d.UID, audio.XiaomiMicDriverUID) {
+			activeXiaomiMic = true
+			break
+		}
+	}
+	c.bundledDriver.ActiveInAudio = activeXiaomiMic
 }
 
 func (c *Controller) clearNoticeSilent() {
 	c.mu.Lock()
-	c.notice = ""
+	c.clearNoticeLocked()
 	c.mu.Unlock()
 }
 
@@ -1957,12 +2703,17 @@ func pickAudioDeviceUID(preferredUID string, devices []audio.DeviceInfo) string 
 }
 
 func containsDeviceUID(devices []audio.DeviceInfo, uid string) bool {
+	_, ok := findDeviceByUID(devices, uid)
+	return ok
+}
+
+func findDeviceByUID(devices []audio.DeviceInfo, uid string) (audio.DeviceInfo, bool) {
 	for _, d := range devices {
 		if d.UID == uid {
-			return true
+			return d, true
 		}
 	}
-	return false
+	return audio.DeviceInfo{}, false
 }
 
 func cloneConfig(src config.Config) config.Config {

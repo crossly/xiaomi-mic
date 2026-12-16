@@ -39,6 +39,7 @@ type BridgeOptions struct {
 	Engine            OutputEngine
 	ListDevices       func() ([]DeviceInfo, error)
 	EnsureUnityVolume func(deviceID uint32) error
+	WatchDevices      func(onChange func()) (stop func())
 	RingCapacity      int
 }
 
@@ -49,12 +50,15 @@ type Bridge struct {
 	engine            OutputEngine
 	listDevices       func() ([]DeviceInfo, error)
 	ensureUnityVolume func(deviceID uint32) error
+	watchDevices      func(onChange func()) (stop func())
 	ring              *RingBuffer
 
-	selectedDevice *DeviceInfo
-	volumePercent  int
-	localMonitor   bool
-	onLevelChange  func(LevelSnapshot)
+	selectedDevice  *DeviceInfo
+	volumePercent   int
+	localMonitor    bool
+	onLevelChange   func(LevelSnapshot)
+	onDevicesChange func()
+	stopWatch       func()
 
 	internalRingGen uint64
 	voiceStreaming  bool
@@ -93,6 +97,10 @@ func NewBridgeWithOptions(opts BridgeOptions) *Bridge {
 	if unity == nil {
 		unity = defaultEnsureUnityVolume
 	}
+	watcher := opts.WatchDevices
+	if watcher == nil {
+		watcher = defaultWatchDevices
+	}
 	capSamples := opts.RingCapacity
 	if capSamples <= 0 {
 		capSamples = DefaultRingCapacity
@@ -102,6 +110,7 @@ func NewBridgeWithOptions(opts BridgeOptions) *Bridge {
 		engine:            eng,
 		listDevices:       lister,
 		ensureUnityVolume: unity,
+		watchDevices:      watcher,
 		ring:              NewRingBuffer(capSamples),
 		volumePercent:     100,
 		pcmFloatBuf:       make([]float32, 0, 512),
@@ -211,6 +220,56 @@ func (b *Bridge) SetLocalMonitor(enabled bool) error {
 func (b *Bridge) OnLevelChange(fn func(LevelSnapshot)) {
 	b.mu.Lock()
 	b.onLevelChange = fn
+	b.mu.Unlock()
+}
+
+// OnDevicesChange registers a callback invoked when CoreAudio output devices change.
+// Passing nil unregisters the callback and stops the underlying device watcher.
+func (b *Bridge) OnDevicesChange(fn func()) {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.onDevicesChange = fn
+	needStart := fn != nil && b.stopWatch == nil && b.watchDevices != nil
+	var prevStop func()
+	if fn == nil && b.stopWatch != nil {
+		prevStop = b.stopWatch
+		b.stopWatch = nil
+	}
+	watcher := b.watchDevices
+	b.mu.Unlock()
+
+	if prevStop != nil {
+		prevStop()
+	}
+	if !needStart {
+		return
+	}
+
+	stop := watcher(func() {
+		b.mu.Lock()
+		if b.closed {
+			b.mu.Unlock()
+			return
+		}
+		cb := b.onDevicesChange
+		b.mu.Unlock()
+		if cb != nil {
+			cb()
+		}
+	})
+
+	b.mu.Lock()
+	if b.closed || b.onDevicesChange == nil || b.stopWatch != nil {
+		b.mu.Unlock()
+		if stop != nil {
+			stop()
+		}
+		return
+	}
+	b.stopWatch = stop
 	b.mu.Unlock()
 }
 
@@ -427,9 +486,15 @@ func (b *Bridge) Close() error {
 	b.voiceStreaming = false
 	b.cancelTestToneLocked()
 	b.ring.Flush()
+	stopWatch := b.stopWatch
+	b.stopWatch = nil
+	b.onDevicesChange = nil
 	close(b.stopCh)
 	b.mu.Unlock()
 
+	if stopWatch != nil {
+		stopWatch()
+	}
 	b.wg.Wait()
 	b.engine.Flush()
 	return b.engine.Close()

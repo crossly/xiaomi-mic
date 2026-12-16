@@ -513,6 +513,120 @@ func TestSortOutputDevicesPriorityAndFindPreferred(t *testing.T) {
 	}
 }
 
+func TestBridgeOnDevicesChangeLifecycleAndNoDeadlock(t *testing.T) {
+	eng := &mockOutputEngine{autoDrain: true}
+	var (
+		mu       sync.Mutex
+		devs     = []DeviceInfo{{ID: 1, UID: "spk", Name: "Speakers", OutputChannels: 2}}
+		trigger  func()
+		watchCnt int
+		stopCnt  int
+	)
+
+	bridge := NewBridgeWithOptions(BridgeOptions{
+		Engine: eng,
+		ListDevices: func() ([]DeviceInfo, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			cp := make([]DeviceInfo, len(devs))
+			copy(cp, devs)
+			return cp, nil
+		},
+		EnsureUnityVolume: func(uint32) error { return nil },
+		WatchDevices: func(onChange func()) func() {
+			mu.Lock()
+			watchCnt++
+			trigger = onChange
+			mu.Unlock()
+			return func() {
+				mu.Lock()
+				stopCnt++
+				mu.Unlock()
+			}
+		},
+	})
+
+	changed := make(chan []DeviceInfo, 2)
+	bridge.OnDevicesChange(func() {
+		// Calling ListDevices and SelectDevice inside the callback must never deadlock.
+		list, err := bridge.ListDevices()
+		if err != nil {
+			t.Errorf("ListDevices in OnDevicesChange failed: %v", err)
+			return
+		}
+		if len(list) > 0 {
+			_ = bridge.SelectDevice(list[0].UID)
+		}
+		changed <- list
+	})
+
+	// Registering another callback reuses the active watcher instead of stacking watchers.
+	bridge.OnDevicesChange(func() {
+		list, err := bridge.ListDevices()
+		if err != nil {
+			t.Errorf("ListDevices in OnDevicesChange failed: %v", err)
+			return
+		}
+		if len(list) > 0 {
+			_ = bridge.SelectDevice(list[len(list)-1].UID)
+		}
+		changed <- list
+	})
+
+	mu.Lock()
+	if watchCnt != 1 || trigger == nil {
+		mu.Unlock()
+		t.Fatalf("expected 1 active watcher, got watchCnt=%d", watchCnt)
+	}
+	devs = append(devs, DeviceInfo{ID: 2, UID: "bh2", Name: "BlackHole 2ch", OutputChannels: 2, IsVirtual: true})
+	cb := trigger
+	mu.Unlock()
+
+	cb()
+
+	select {
+	case list := <-changed:
+		if len(list) != 2 {
+			t.Fatalf("expected 2 devices in callback, got %d", len(list))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for OnDevicesChange callback")
+	}
+
+	if sel := bridge.SelectedDevice(); sel == nil || sel.UID != "bh2" {
+		t.Fatalf("expected SelectDevice inside callback to select bh2, got %+v", sel)
+	}
+
+	if err := bridge.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	mu.Lock()
+	stops := stopCnt
+	mu.Unlock()
+	if stops != 1 {
+		t.Fatalf("expected stopCnt=1 after Bridge.Close, got %d", stops)
+	}
+
+	// Triggering after Close must be a no-op.
+	cb()
+	select {
+	case <-changed:
+		t.Fatal("did not expect OnDevicesChange callback after Close")
+	default:
+	}
+}
+
+func TestWatchOutputDevicesSmoke(t *testing.T) {
+	stop := WatchOutputDevices(func() {})
+	if stop == nil {
+		t.Fatal("expected non-nil stop func")
+	}
+	stop()
+	// Idempotent stop.
+	stop()
+}
+
 func TestListOutputDevicesLiveSmoke(t *testing.T) {
 	devices, err := ListOutputDevices()
 	if err != nil {

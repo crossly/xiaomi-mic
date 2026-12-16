@@ -66,14 +66,20 @@ All permissive dependencies above are compatible with `GPL-3.0-only`.
 
 ---
 
-## 3. Virtual Audio Loopback Drivers (Not Bundled)
+## 3. Built-in Virtual Audio Driver (`XiaomiMicAudio.driver`)
 
-XiaomiMic does **not** bundle, embed, or redistribute any virtual audio kernel/HAL driver binaries or source code. At runtime, it detects and routes decoded audio to user-installed macOS CoreAudio loopback devices, such as:
+XiaomiMic includes a built-in, open-source 2-channel CoreAudio HAL virtual microphone driver compiled from source in [driver/XiaomiMicAudio/XiaomiMicAudio.c](driver/XiaomiMicAudio/XiaomiMicAudio.c) and bundled inside `XiaomiMic.app/Contents/Resources/XiaomiMicAudio.driver`:
 
-- **BlackHole (`BlackHole 2ch`)** — Official Download: https://existential.audio/blackhole/ · Source: https://github.com/ExistentialAudio/BlackHole (Copyright © Existential Audio Inc., `GPL-3.0`; Homebrew: `brew install blackhole-2ch`)
-- **`MiRemoteV 2ch`** (derived from BlackHole `v0.7.1`, `GPL-3.0`) — Available via upstream `HD838A/remote-mic-app` Releases: https://github.com/HD838A/remote-mic-app/releases
+- **Upstream Source**: Derived from `ExistentialAudio/BlackHole` `v0.7.1` (https://github.com/ExistentialAudio/BlackHole)
+- **Original Copyright**: `Copyright (C) 2019–2026 Existential Audio Inc.`
+- **License**: GNU General Public License v3.0 (`GPL-3.0`), fully compatible with XiaomiMic's `GPL-3.0-only` license.
+- **Modifications & Branding Compliance**:
+  - Completely rebranded as `XiaomiMic 2ch` (`XiaomiMicAudio.driver`, Bundle ID `com.xiaomimic.audio.2ch`, CoreAudio UID `XiaomiMic2ch_UID`, Manufacturer `XiaomiMic`, fresh `CFPlugInFactories` UUID) with no BlackHole names, logos, or trademarks.
+  - Defaults `kDevice_TransportType` to `kAudioDeviceTransportTypeUSB` (`'usb '`) so macOS voice input applications (including Doubao and system dictation) recognize it as a standard USB microphone.
 
-Users are responsible for installing any third-party virtual audio driver separately from the links above (for example via Homebrew `brew install blackhole-2ch`).
+XiaomiMic also continues to detect and support user-installed third-party CoreAudio loopback devices:
+- **BlackHole (`BlackHole 2ch`)** — https://existential.audio/blackhole/ · https://github.com/ExistentialAudio/BlackHole (`GPL-3.0`)
+- **`MiRemoteV 2ch`** — https://github.com/HD838A/remote-mic-app/releases (`GPL-3.0`)
 
 ---
 

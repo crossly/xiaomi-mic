@@ -112,8 +112,9 @@ type Config struct {
 	ShowDockIcon           bool                                       `json:"showDockIcon"`
 	OpenPanelAtLaunch      bool                                       `json:"openPanelAtLaunch"`
 	AutoReconnect          bool                                       `json:"autoReconnect"`
-	SelectedAudioDeviceUID string                                     `json:"selectedAudioDeviceUid,omitempty"`
-	OutputVolumePercent    int                                        `json:"outputVolumePercent"`
+	SelectedAudioDeviceUID            string                                     `json:"selectedAudioDeviceUid,omitempty"`
+	VirtualDriverAutoInstallDismissed bool                                       `json:"virtualDriverAutoInstallDismissed,omitempty"`
+	OutputVolumePercent               int                                        `json:"outputVolumePercent"`
 	LocalMonitorEnabled    bool                                       `json:"localMonitorEnabled"`
 	VoiceKeyMode           VoiceKeyMode                               `json:"voiceKeyMode"`
 	VoiceFnTapMode         bool                                       `json:"voiceFnTapMode"`

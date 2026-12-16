@@ -2,13 +2,16 @@ package ui
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"xiaomi-mic/internal/config"
+	"xiaomi-mic/internal/core"
 	"xiaomi-mic/internal/i18n"
 	"xiaomi-mic/internal/input"
 	"xiaomi-mic/internal/keymap"
@@ -81,6 +84,40 @@ var shortcutKeyOptions = []shortcutKeyOption{
 	{111, "F12"},
 }
 
+type triggerSegState struct {
+	Lang   i18n.Lang
+	Single int
+	Double int
+	Long   int
+}
+
+func countTriggerBindings(bindings map[string]map[config.ButtonTrigger]config.ButtonBinding) (single, double, long int) {
+	for _, perBtn := range bindings {
+		for trig, b := range perBtn {
+			if b.Action == "" || b.Action == config.ActionDisabled {
+				continue
+			}
+			switch trig {
+			case config.TriggerSingle:
+				single++
+			case config.TriggerDouble:
+				double++
+			case config.TriggerLong:
+				long++
+			}
+		}
+	}
+	return single, double, long
+}
+
+func triggerTabLabel(lang i18n.Lang, key string, count int) string {
+	base := i18n.T(lang, key)
+	if count > 0 {
+		return fmt.Sprintf("%s (%d)", base, count)
+	}
+	return base
+}
+
 func (a *AppUI) renderKeysTab(vibrant ui.Reader[bool]) {
 	// Master Enable Card
 	cardColumn(vibrant, func() {
@@ -129,12 +166,20 @@ func (a *AppUI) renderKeysTab(vibrant ui.Reader[bool]) {
 
 	// Enabled key mapping controls
 	ui.Show(a.customMapVal.Get, func() {
-		ui.DynamicOn(a.lang.Get, func(lang i18n.Lang) {
+		ui.DynamicOn(func() triggerSegState {
+			single, double, long := countTriggerBindings(a.snap.Get().Config.ButtonBindings)
+			return triggerSegState{
+				Lang:   a.lang.Get(),
+				Single: single,
+				Double: double,
+				Long:   long,
+			}
+		}, func(st triggerSegState) {
 			ui.Segmented(
 				a.selectedTrigger,
-				i18n.T(lang, "keys.trigger.single"),
-				i18n.T(lang, "keys.trigger.double"),
-				i18n.T(lang, "keys.trigger.long"),
+				triggerTabLabel(st.Lang, "keys.trigger.single", st.Single),
+				triggerTabLabel(st.Lang, "keys.trigger.double", st.Double),
+				triggerTabLabel(st.Lang, "keys.trigger.long", st.Long),
 			).FillEqually().Label("Button Trigger")
 		})
 
@@ -220,11 +265,38 @@ func (a *AppUI) renderButtonRow(btn keymap.RemoteButton, trigger config.ButtonTr
 		})
 	}
 
-	ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.Padding(2, 0)).Children(func() {
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Gap(6),
+		s.Radius(6),
+		s.Padding(4, 6),
+		s.Dynamic(func() s.Attr {
+			if a.activeButton.Get() == btn {
+				return s.Background(s.Palette.Accent.Alpha(0.12))
+			}
+			return s.Attr{}
+		}),
+	).Children(func() {
 		ui.Row().Style(rowBetweenStyle).Children(func() {
-			ui.Text(func() string {
-				return i18n.T(a.lang.Get(), btn.LabelKey())
-			}).Style(bodyTextStyle, s.FontWeight(s.Medium), s.Width(86), s.NoShrink(true))
+			ui.Row().Style(
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Gap(4),
+				s.MinWidth(86),
+				s.NoShrink(true),
+			).Children(func() {
+				ui.Text(func() string {
+					return i18n.T(a.lang.Get(), btn.LabelKey())
+				}).Style(bodyTextStyle, s.FontWeight(s.Medium), s.SingleLine(true))
+
+				ui.Show(func() bool {
+					return a.activeButton.Get() == btn
+				}, func() {
+					roleTagPill(func() string {
+						return liveTriggerLabel(a.lang.Get(), a.activeTrigger.Get())
+					}, s.Palette.Accent)
+				})
+			})
 
 			renderSelect(
 				actionSig,
@@ -282,23 +354,74 @@ func (a *AppUI) renderButtonRow(btn keymap.RemoteButton, trigger config.ButtonTr
 		ui.Show(func() bool {
 			return actionSig.Get() == config.ActionOpenApp
 		}, func() {
-			ui.Column().Style(s.Padding(0, 0, 0, 94), s.Gap(4)).Children(func() {
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Gap(6),
+				s.Padding(0, 0, 0, 94),
+			).Children(func() {
 				inp := ui.TextInput(appPathSig).Placeholder(func() string {
 					if a.lang.Get() == i18n.LangZhHans {
 						return "/Applications/Safari.app 或 com.apple.Safari"
 					}
 					return "/Applications/Safari.app or com.apple.Safari"
 				}).Label("Application Path or Bundle ID")
-				inp.Style(s.Width(s.Fill), s.FontSize(11.5))
+				inp.Style(s.Grow(1), s.MinWidth(0), s.FontSize(11.5))
 				inp.OnFocus(func(in bool) {
 					appFocused.Set(in)
 				})
 				inp.OnChange(func() {
 					saveAppPath()
 				})
+
+				ui.Button(func() string {
+					return i18n.T(a.lang.Get(), "keys.choose_app_btn")
+				}).Label("Choose App").Style(compactButtonStyle, s.NoShrink(true)).OnClick(func() {
+					appFocused.Set(false)
+					lang := a.lang.Peek()
+					title := i18n.T(lang, "keys.choose_app")
+					picker := a.pickApp
+					if picker == nil {
+						return
+					}
+					go func() {
+						chosen, err := picker(title)
+						if err != nil {
+							a.ctrl.SetNoticeWithKind(core.NoticeError, err.Error(), 3*time.Second)
+							return
+						}
+						chosen = strings.TrimSpace(chosen)
+						if chosen == "" {
+							return
+						}
+						a.ctrl.SetButtonBinding(btnKey, trigger, config.ButtonBinding{
+							Action:  config.ActionOpenApp,
+							AppPath: chosen,
+						})
+						a.ctrl.SetNoticeWithKind(
+							core.NoticeSuccess,
+							i18n.Tf(lang, "keys.app_selected_notice", filepath.Base(chosen)),
+							3*time.Second,
+						)
+					}()
+				})
 			})
 		})
 	})
+}
+
+func liveTriggerLabel(lang i18n.Lang, trigger config.ButtonTrigger) string {
+	switch trigger {
+	case config.TriggerSingle:
+		return i18n.T(lang, "keys.live_single")
+	case config.TriggerDouble:
+		return i18n.T(lang, "keys.live_double")
+	case config.TriggerLong:
+		return i18n.T(lang, "keys.live_long")
+	default:
+		return i18n.T(lang, "keys.live_pressed")
+	}
 }
 
 func modTogglePill(sym string, flag uint64, modsSig *ui.Signal[uint64], onChange func()) {

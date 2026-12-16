@@ -10,7 +10,7 @@ import (
 	appUI "xiaomi-mic/internal/ui"
 )
 
-var appVersion = "0.1.2"
+var appVersion = "0.2.0"
 
 func main() {
 	mygo.App.SetName("XiaomiMic")
@@ -25,7 +25,17 @@ func main() {
 	})
 	ui := appUI.NewAppUI(ctrl)
 
+	var (
+		releaseKeepRunning func()
+		offSuspend         func()
+		offResume          func()
+	)
+
 	mygo.App.WhenReady(func() {
+		releaseKeepRunning = mygo.Power.KeepRunning("XiaomiMic BLE remote & audio bridge")
+		offSuspend = mygo.Power.OnSuspend(ctrl.HandleSystemSuspend)
+		offResume = mygo.Power.OnResume(ctrl.HandleSystemResume)
+
 		if err := ctrl.Start(); err != nil {
 			log.Printf("controller start error: %v", err)
 		}
@@ -43,6 +53,15 @@ func main() {
 
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 		ui.Destroy()
+		if offSuspend != nil {
+			offSuspend()
+		}
+		if offResume != nil {
+			offResume()
+		}
+		if releaseKeepRunning != nil {
+			releaseKeepRunning()
+		}
 		if err := ctrl.Close(); err != nil {
 			log.Printf("controller close warning: %v", err)
 		}

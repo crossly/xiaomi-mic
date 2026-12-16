@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -357,6 +358,8 @@ func (a *AppUI) renderOverviewTab(vibrant ui.Reader[bool]) {
 					lang := a.lang.Get()
 					kind, _ := selectedVirtualChannelKind(a.snap.Get())
 					switch kind {
+					case audio.ChannelXiaomiMic2ch:
+						return i18n.T(lang, "audio.channel.ready_xiaomimic")
 					case audio.ChannelMiRemoteV2ch:
 						return i18n.T(lang, "audio.channel.ready_miremote")
 					case audio.ChannelBlackHole2ch:
@@ -377,21 +380,70 @@ func (a *AppUI) renderOverviewTab(vibrant ui.Reader[bool]) {
 					}).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 					ui.Text(func() string {
-						return i18n.T(a.lang.Get(), "audio.channel.missing_desc")
+						snap := a.snap.Get()
+						lang := a.lang.Get()
+						if snap.DriverPhase == audio.DriverPhaseInstalling {
+							return i18n.T(lang, "audio.driver.installing")
+						}
+						if snap.BundledDriver.BundledAvailable {
+							return i18n.T(lang, "audio.channel.missing_builtin")
+						}
+						return i18n.T(lang, "audio.channel.missing_desc")
 					}).Style(mutedTextStyle)
 
-					ui.Row().Style(rowCenterStyle).Children(func() {
-						ui.PrimaryButton(func() string {
-							return i18n.T(a.lang.Get(), "audio.channel.copy_brew")
-						}).Style(compactButtonStyle).OnClick(func() {
-							copyClipboardText(ctx, "brew install blackhole-2ch")
-							a.ctrl.SetNotice(i18n.T(a.lang.Peek(), "audio.channel.copied_notice"))
-						})
+					// Primary built-in driver 1-click install when bundled driver is available
+					ui.Show(func() bool {
+						snap := a.snap.Get()
+						return snap.BundledDriver.BundledAvailable && snap.DriverPhase != audio.DriverPhaseInstalling
+					}, func() {
+						ui.Row().Style(rowCenterStyle).Children(func() {
+							ui.PrimaryButton(func() string {
+								return i18n.T(a.lang.Get(), "audio.driver.install_cta")
+							}).Label("Install Built-in Virtual Mic").Style(compactButtonStyle).OnClick(func() {
+								go func() { _ = a.ctrl.InstallVirtualAudioDriver() }()
+							})
 
-						ui.Button(func() string {
-							return i18n.T(a.lang.Get(), "audio.refresh_devices")
-						}).Style(compactButtonStyle).OnClick(func() {
-							go func() { _ = a.ctrl.RefreshAudioDevices() }()
+							ui.Button(func() string {
+								return i18n.T(a.lang.Get(), "audio.refresh_devices")
+							}).Style(compactButtonStyle).OnClick(func() {
+								go func() { _ = a.ctrl.RefreshAudioDevices() }()
+							})
+						})
+					})
+
+					// Fallback external install options when bundled driver is not present
+					ui.Show(func() bool {
+						return !a.snap.Get().BundledDriver.BundledAvailable
+					}, func() {
+						ui.Column().Style(s.Gap(6)).Children(func() {
+							ui.Row().Style(rowCenterStyle).Children(func() {
+								ui.PrimaryButton(func() string {
+									return i18n.T(a.lang.Get(), "audio.channel.copy_brew")
+								}).Style(compactButtonStyle).OnClick(func() {
+									copyClipboardText(ctx, "brew install blackhole-2ch")
+									a.ctrl.SetNoticeWithKind(core.NoticeSuccess, i18n.T(a.lang.Peek(), "audio.channel.copied_notice"), 4*time.Second)
+								})
+
+								ui.Button(func() string {
+									return i18n.T(a.lang.Get(), "audio.refresh_devices")
+								}).Style(compactButtonStyle).OnClick(func() {
+									go func() { _ = a.ctrl.RefreshAudioDevices() }()
+								})
+							})
+
+							ui.Row().Style(rowCenterStyle, s.Gap(6)).Children(func() {
+								ui.Button(func() string {
+									return i18n.T(a.lang.Get(), "audio.channel.download_blackhole")
+								}).Style(s.Padding(3, 8), s.FontSize(11), s.Radius(6)).OnClick(func() {
+									go func() { _ = a.ctrl.OpenURL("https://existential.audio/blackhole/") }()
+								})
+
+								ui.Button(func() string {
+									return i18n.T(a.lang.Get(), "audio.channel.download_miremote")
+								}).Style(s.Padding(3, 8), s.FontSize(11), s.Radius(6)).OnClick(func() {
+									go func() { _ = a.ctrl.OpenURL("https://github.com/HD838A/remote-mic-app/releases") }()
+								})
+							})
 						})
 					})
 				})
@@ -424,13 +476,18 @@ func (a *AppUI) renderOverviewTab(vibrant ui.Reader[bool]) {
 							s.Radius(5),
 						).OnClick(func() {
 							a.ctrl.SetVolumePercent(100)
+							a.clearClippingWarn()
 						})
 					})
 				})
 			})
 
 			ui.Slider(a.volumeVal, 0, 1000).Label("Output Gain").Style(s.Width(s.Fill)).OnChange(func() {
-				a.ctrl.SetVolumePercent(int(a.volumeVal.Peek() + 0.5))
+				pct := int(a.volumeVal.Peek() + 0.5)
+				a.ctrl.SetVolumePercent(pct)
+				if pct <= 100 {
+					a.clearClippingWarn()
+				}
 			})
 		})
 
@@ -441,12 +498,20 @@ func (a *AppUI) renderOverviewTab(vibrant ui.Reader[bool]) {
 					return i18n.T(a.lang.Get(), "audio.level_meter")
 				}).Style(mutedTextStyle)
 
-				ui.Text(func() string {
-					if !a.levelActive.Get() {
-						return "-∞ dBFS"
-					}
-					return fmt.Sprintf("%.1f dBFS", a.levelRMS.Get())
-				}).Style(tabularMutedStyle)
+				ui.Row().Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6)).Children(func() {
+					ui.Show(a.clippingWarn.Get, func() {
+						roleTagPill(func() string {
+							return i18n.T(a.lang.Get(), "audio.clipping_warn")
+						}, s.Palette.Danger)
+					})
+
+					ui.Text(func() string {
+						if !a.levelActive.Get() {
+							return "-∞ dBFS"
+						}
+						return fmt.Sprintf("%.1f dBFS", a.levelRMS.Get())
+					}).Style(tabularMutedStyle)
+				})
 			})
 
 			ui.Meter(a.levelNorm, 0, 1, &ui.MeterLevels{

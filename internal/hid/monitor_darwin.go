@@ -27,14 +27,18 @@ type Monitor struct {
 	OnReport       func(usages []uint16)
 	OnStatusChange func(Status)
 
-	mu           sync.Mutex
-	running      bool
-	ctx          *C.HIDMonitorContext
-	handle       cgo.Handle
-	hasHandle    bool
-	keymapState  *C.HIDKeyMapState
-	dedup        *reportDeduplicator
-	status       Status
+	opMu        sync.Mutex // serializes Start, Stop, Close
+	keymapMu    sync.RWMutex
+	closed      bool
+	keymapState *C.HIDKeyMapState
+
+	mu        sync.Mutex
+	running   bool
+	ctx       *C.HIDMonitorContext
+	handle    cgo.Handle
+	hasHandle bool
+	dedup     *reportDeduplicator
+	status    Status
 }
 
 // NewMonitor creates a new macOS IOKit HID Monitor.
@@ -50,13 +54,32 @@ func NewMonitor() *Monitor {
 
 // Start launches the background IOHIDManager CFRunLoop thread.
 func (m *Monitor) Start() error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	m.keymapMu.RLock()
+	closed := m.closed
+	hasKM := m.keymapState != nil
+	m.keymapMu.RUnlock()
+	if closed {
+		return errors.New("hid: monitor closed")
+	}
+	if !hasKM {
+		m.keymapMu.Lock()
+		if m.closed {
+			m.keymapMu.Unlock()
+			return errors.New("hid: monitor closed")
+		}
+		if m.keymapState == nil {
+			m.keymapState = C.hid_keymap_create()
+		}
+		m.keymapMu.Unlock()
+	}
+
 	m.mu.Lock()
 	if m.running {
 		m.mu.Unlock()
 		return nil
-	}
-	if m.keymapState == nil {
-		m.keymapState = C.hid_keymap_create()
 	}
 	handle := cgo.NewHandle(m)
 	m.handle = handle
@@ -90,6 +113,12 @@ func (m *Monitor) Start() error {
 // Stop halts the background CFRunLoop thread, closes open HID devices, and
 // restores any snapshotted hardware UserKeyMapping overrides.
 func (m *Monitor) Stop() {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	m.stopLocked()
+}
+
+func (m *Monitor) stopLocked() {
 	m.mu.Lock()
 	cCtx := m.ctx
 	running := m.running
@@ -126,14 +155,19 @@ func (m *Monitor) Stop() {
 
 // Close stops the monitor and frees its native keymap snapshot state.
 func (m *Monitor) Close() error {
-	m.Stop()
-	m.mu.Lock()
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	m.stopLocked()
+
+	m.keymapMu.Lock()
+	m.closed = true
 	km := m.keymapState
 	m.keymapState = nil
-	m.mu.Unlock()
 	if km != nil {
 		C.hid_keymap_destroy(km)
 	}
+	m.keymapMu.Unlock()
 	return nil
 }
 
@@ -160,15 +194,14 @@ func (m *Monitor) ApplyVoiceKeyMapping(mode config.VoiceKeyMode, fnTapMode bool,
 		}
 	}
 
-	m.mu.Lock()
-	if m.keymapState == nil {
-		m.keymapState = C.hid_keymap_create()
+	m.keymapMu.RLock()
+	if m.closed || m.keymapState == nil {
+		m.keymapMu.RUnlock()
+		return errors.New("hid: monitor closed")
 	}
-	km := m.keymapState
-	m.mu.Unlock()
 
 	var errBuf [256]C.char
-	rc := C.hid_keymap_apply(km, &cPairs[0], C.size_t(len(cPairs)), &errBuf[0], C.size_t(len(errBuf)))
+	rc := C.hid_keymap_apply(m.keymapState, &cPairs[0], C.size_t(len(cPairs)), &errBuf[0], C.size_t(len(errBuf)))
 	if rc != 0 {
 		msg := C.GoString(&errBuf[0])
 		if msg == "" {
@@ -177,6 +210,7 @@ func (m *Monitor) ApplyVoiceKeyMapping(mode config.VoiceKeyMode, fnTapMode bool,
 		m.mu.Lock()
 		m.status.LastError = msg
 		m.mu.Unlock()
+		m.keymapMu.RUnlock()
 		return errors.New(msg)
 	}
 
@@ -187,6 +221,7 @@ func (m *Monitor) ApplyVoiceKeyMapping(mode config.VoiceKeyMode, fnTapMode bool,
 	st := m.status
 	cb := m.OnStatusChange
 	m.mu.Unlock()
+	m.keymapMu.RUnlock()
 
 	if cb != nil {
 		cb(st)
@@ -197,15 +232,14 @@ func (m *Monitor) ApplyVoiceKeyMapping(mode config.VoiceKeyMode, fnTapMode bool,
 // RestoreVoiceKeyMapping restores the original UserKeyMapping snapshot taken
 // before ApplyVoiceKeyMapping modified any attached Xiaomi remote services.
 func (m *Monitor) RestoreVoiceKeyMapping() error {
-	m.mu.Lock()
-	km := m.keymapState
-	m.mu.Unlock()
-	if km == nil {
+	m.keymapMu.RLock()
+	defer m.keymapMu.RUnlock()
+	if m.closed || m.keymapState == nil {
 		return nil
 	}
 
 	var errBuf [256]C.char
-	rc := C.hid_keymap_restore(km, &errBuf[0], C.size_t(len(errBuf)))
+	rc := C.hid_keymap_restore(m.keymapState, &errBuf[0], C.size_t(len(errBuf)))
 	if rc != 0 {
 		msg := C.GoString(&errBuf[0])
 		if msg == "" {

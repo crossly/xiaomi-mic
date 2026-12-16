@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"xiaomi-mic/internal/ble"
+	"xiaomi-mic/internal/core"
 	"xiaomi-mic/internal/i18n"
 	"xiaomi-mic/internal/updater"
 )
@@ -52,6 +53,50 @@ func (a *AppUI) RenderPanel() {
 			)
 
 			ui.Spacer()
+
+			// Compact header battery badge (only when connected with battery and no permission alert)
+			ui.Show(func() bool {
+				snap := a.snap.Get()
+				return snap.Remote.Connected && snap.Remote.BatteryPercent != nil && snap.Permissions.MissingCount() == 0
+			}, func() {
+				ui.Row().
+					Label("Header Battery").
+					Style(
+						s.Align(s.Center),
+						s.Padding(3, 7),
+						s.Radius(999),
+						s.Cursor(s.CursorDefault),
+						s.NoShrink(true),
+						s.Dynamic(func() s.Attr {
+							c := headerBatteryColor(a.snap.Get())
+							return s.Of(
+								s.Background(c.Alpha(0.12)),
+								s.BorderWidth(1),
+								s.BorderColor(c.Alpha(0.28)),
+							)
+						}),
+					).
+					OnClick(func() {
+						a.activeTab.Set(TabOverview)
+					}).
+					Children(func() {
+						ui.Text(func() string {
+							r := a.snap.Get().Remote
+							if r.BatteryPercent == nil {
+								return ""
+							}
+							return fmt.Sprintf("%d%%", *r.BatteryPercent)
+						}).Style(
+							s.FontSize(11),
+							s.FontWeight(s.Semibold),
+							s.SingleLine(true),
+							s.FontFeatures("tnum"),
+							s.Dynamic(func() s.Attr {
+								return s.TextColor(headerBatteryColor(a.snap.Get()))
+							}),
+						)
+					})
+			})
 
 			// Conditional update available badge
 			ui.Show(func() bool {
@@ -153,7 +198,9 @@ func (a *AppUI) RenderPanel() {
 		ui.Show(func() bool {
 			return a.snap.Get().Notice != ""
 		}, func() {
-			ui.Row().Style(alertBannerStyle(s.Palette.Accent)).Children(func() {
+			ui.Row().Style(s.Dynamic(func() s.Attr {
+				return alertBannerStyle(noticeToneColor(a.snap.Get().NoticeKind))
+			})).Children(func() {
 				ui.Text(func() string {
 					return a.snap.Get().Notice
 				}).Style(
@@ -233,6 +280,20 @@ func (a *AppUI) RenderPanel() {
 					},
 				},
 			)
+
+			ui.AlertDialog(
+				a.confirmUninstallDriver,
+				i18n.T(lang, "audio.driver.uninstall_confirm_title"),
+				i18n.T(lang, "audio.driver.uninstall_confirm_body"),
+				ui.AlertButton{Label: i18n.T(lang, "common.cancel")},
+				ui.AlertButton{
+					Label:       i18n.T(lang, "common.confirm"),
+					Destructive: true,
+					OnClick: func() {
+						go func() { _ = a.ctrl.UninstallVirtualAudioDriver() }()
+					},
+				},
+			)
 		})
 	})
 }
@@ -255,5 +316,25 @@ func remoteStatusColor(r ble.DeviceState) s.Color {
 		return s.Palette.TextMuted
 	default:
 		return s.Palette.TextMuted
+	}
+}
+
+func headerBatteryColor(snap core.Snapshot) s.Color {
+	if snap.Remote.BatteryPercent != nil && *snap.Remote.BatteryPercent <= 20 {
+		return s.Palette.Warning
+	}
+	return s.Palette.Success
+}
+
+func noticeToneColor(kind core.NoticeKind) s.Color {
+	switch kind {
+	case core.NoticeSuccess:
+		return s.Palette.Success
+	case core.NoticeWarning:
+		return s.Palette.Warning
+	case core.NoticeError:
+		return s.Palette.Danger
+	default:
+		return s.Palette.Accent
 	}
 }

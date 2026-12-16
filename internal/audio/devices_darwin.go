@@ -11,6 +11,8 @@ import "C"
 
 import (
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -72,4 +74,88 @@ func EnsureUnityVolume(deviceID uint32) error {
 // DefaultOutputDeviceID returns the current macOS system default output AudioDeviceID (read-only).
 func DefaultOutputDeviceID() uint32 {
 	return uint32(C.audio_default_output_device_id())
+}
+
+type deviceWatcher struct {
+	onChange func()
+	ch       chan struct{}
+	done     chan struct{}
+	stopped  atomic.Bool
+}
+
+var (
+	deviceWatcherMu   sync.RWMutex
+	deviceWatcherSeq  atomic.Uintptr
+	deviceWatchers    = make(map[uintptr]*deviceWatcher)
+)
+
+// WatchOutputDevices registers a CoreAudio listener on kAudioHardwarePropertyDevices
+// and invokes onChange asynchronously whenever macOS audio devices are added or removed.
+// Call the returned stop function to unregister the listener and release resources.
+func WatchOutputDevices(onChange func()) (stop func()) {
+	if onChange == nil {
+		return func() {}
+	}
+	w := &deviceWatcher{
+		onChange: onChange,
+		ch:       make(chan struct{}, 1),
+		done:     make(chan struct{}),
+	}
+	id := deviceWatcherSeq.Add(1)
+	deviceWatcherMu.Lock()
+	deviceWatchers[id] = w
+	deviceWatcherMu.Unlock()
+
+	if st := C.audio_watch_devices_add(C.uintptr_t(id)); st != 0 {
+		deviceWatcherMu.Lock()
+		delete(deviceWatchers, id)
+		deviceWatcherMu.Unlock()
+		return func() {}
+	}
+
+	go func() {
+		for {
+			select {
+			case <-w.done:
+				return
+			case <-w.ch:
+				if w.stopped.Load() {
+					return
+				}
+				w.onChange()
+			}
+		}
+	}()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			w.stopped.Store(true)
+			C.audio_watch_devices_remove(C.uintptr_t(id))
+			deviceWatcherMu.Lock()
+			delete(deviceWatchers, id)
+			deviceWatcherMu.Unlock()
+			close(w.done)
+		})
+	}
+}
+
+func defaultWatchDevices(onChange func()) (stop func()) {
+	return WatchOutputDevices(onChange)
+}
+
+//export goAudioDevicesChanged
+func goAudioDevicesChanged(handle C.uintptr_t) {
+	if handle == 0 {
+		return
+	}
+	deviceWatcherMu.RLock()
+	w := deviceWatchers[uintptr(handle)]
+	if w != nil && !w.stopped.Load() {
+		select {
+		case w.ch <- struct{}{}:
+		default:
+		}
+	}
+	deviceWatcherMu.RUnlock()
 }

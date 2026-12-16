@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "devices_darwin.h"
+#include "_cgo_export.h"
 
 static char *copyCFStringUTF8(CFStringRef cfStr) {
     if (!cfStr) {
@@ -249,4 +250,48 @@ uint32_t audio_default_output_device_id(void) {
         return 0;
     }
     return (uint32_t)devID;
+}
+
+static OSStatus audioDevicesPropertyListener(
+    AudioObjectID inObjectID,
+    UInt32 inNumberAddresses,
+    const AudioObjectPropertyAddress *inAddresses,
+    void *inClientData
+) {
+    (void)inObjectID;
+    (void)inNumberAddresses;
+    (void)inAddresses;
+    if (inClientData != NULL) {
+        goAudioDevicesChanged((uintptr_t)inClientData);
+    }
+    return noErr;
+}
+
+int audio_watch_devices_add(uintptr_t handle) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    OSStatus err = AudioObjectAddPropertyListener(
+        kAudioObjectSystemObject,
+        &addr,
+        audioDevicesPropertyListener,
+        (void *)handle
+    );
+    return (int)err;
+}
+
+void audio_watch_devices_remove(uintptr_t handle) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioObjectRemovePropertyListener(
+        kAudioObjectSystemObject,
+        &addr,
+        audioDevicesPropertyListener,
+        (void *)handle
+    );
 }

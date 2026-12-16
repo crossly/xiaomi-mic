@@ -39,9 +39,15 @@ type VirtualChannelKind string
 
 const (
 	ChannelNone         VirtualChannelKind = ""
+	ChannelXiaomiMic2ch VirtualChannelKind = "xiaomimic_2ch"
 	ChannelMiRemoteV2ch VirtualChannelKind = "miremote_2ch"
 	ChannelBlackHole2ch VirtualChannelKind = "blackhole_2ch"
 	ChannelOtherVirtual VirtualChannelKind = "other_virtual"
+
+	XiaomiMicDriverUID        = "XiaomiMic2ch_UID"
+	XiaomiMicDriverName       = "XiaomiMic 2ch"
+	XiaomiMicDriverBundleName = "XiaomiMicAudio.driver"
+	HALPlugInsDir             = "/Library/Audio/Plug-Ins/HAL"
 )
 
 // DeviceInfo describes a macOS CoreAudio output device.
@@ -280,6 +286,7 @@ func ApplyGainAndClamp(samples []int16, gain float32) (out []float32, clips uint
 }
 
 var knownVirtualDevicePatterns = []string{
+	"xiaomimic",
 	"miremotev",
 	"miremotebridge",
 	"blackhole",
@@ -312,6 +319,8 @@ func ClassifyVirtualChannel(uid, name string, transportType uint32, inCh, outCh 
 	isDuplex := inCh > 0 && outCh > 0
 
 	switch {
+	case strings.EqualFold(trimmedUID, XiaomiMicDriverUID):
+		return ChannelXiaomiMic2ch, true, true
 	case strings.EqualFold(trimmedUID, "MiRemoteV2ch_UID"):
 		return ChannelMiRemoteV2ch, true, true
 	case strings.EqualFold(trimmedUID, "BlackHole2ch_UID"):
@@ -319,6 +328,11 @@ func ClassifyVirtualChannel(uid, name string, transportType uint32, inCh, outCh 
 	}
 
 	if isDuplex {
+		if strings.Contains(lowerName, "xiaomimic 2ch") ||
+			strings.Contains(lowerName, "xiaomimic2ch") ||
+			strings.Contains(lowerName, "xiaomimic audio") {
+			return ChannelXiaomiMic2ch, true, true
+		}
 		if strings.Contains(lowerName, "miremotev 2ch") ||
 			strings.Contains(lowerName, "miremotev2ch") ||
 			strings.Contains(lowerName, "sayall") {
@@ -338,29 +352,34 @@ func ClassifyVirtualChannel(uid, name string, transportType uint32, inCh, outCh 
 
 func deviceSortRank(d DeviceInfo) int {
 	switch d.ChannelKind {
-	case ChannelMiRemoteV2ch:
+	case ChannelXiaomiMic2ch:
 		if d.IsRecommended {
 			return 0
 		}
-		return 4
-	case ChannelBlackHole2ch:
+		return 5
+	case ChannelMiRemoteV2ch:
 		if d.IsRecommended {
 			return 1
 		}
-		return 5
-	case ChannelOtherVirtual:
+		return 6
+	case ChannelBlackHole2ch:
 		if d.IsRecommended {
 			return 2
 		}
-		return 6
+		return 7
+	case ChannelOtherVirtual:
+		if d.IsRecommended {
+			return 3
+		}
+		return 8
 	default:
 		if d.IsVirtual {
 			if d.IsRecommended {
-				return 3
+				return 4
 			}
-			return 7
+			return 9
 		}
-		return 8
+		return 10
 	}
 }
 
@@ -386,7 +405,7 @@ func SortOutputDevices(devices []DeviceInfo) {
 func FindPreferredVirtualDevice(devices []DeviceInfo) *DeviceInfo {
 	var (
 		best     DeviceInfo
-		bestRank = 8
+		bestRank = 10
 		found    bool
 	)
 	for _, d := range devices {

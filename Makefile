@@ -1,7 +1,7 @@
 GOTOOLCHAIN ?= auto
 GO := GOTOOLCHAIN=$(GOTOOLCHAIN) go
 
-VERSION ?= 0.1.2
+VERSION ?= 0.2.0
 BUILD_NUMBER ?= 1
 APP_VERSION := $(patsubst v%,%,$(VERSION))
 LDFLAGS := -s -w -X main.appVersion=$(APP_VERSION)
@@ -14,7 +14,7 @@ MACOS_DIR := $(APP_BUNDLE)/Contents/MacOS
 RESOURCES_DIR := $(APP_BUNDLE)/Contents/Resources
 BINARY := $(DIST_DIR)/xiaomi-mic
 
-.PHONY: test build run icon bundle release install-driver clean
+.PHONY: test build run icon driver bundle release install-driver clean
 
 icon:
 	@TMP_ICONSET=$$(mktemp -d /tmp/XiaomiMic.XXXXXX).iconset; \
@@ -35,10 +35,15 @@ build:
 run:
 	CGO_ENABLED=1 $(GO) run ./cmd/xiaomi-mic
 
-bundle:
+driver:
+	./scripts/build-virtual-driver.sh "$(DIST_DIR)/XiaomiMicAudio.driver" "$(APP_VERSION)"
+
+bundle: driver
 	@mkdir -p $(MACOS_DIR) $(RESOURCES_DIR)
 	CGO_ENABLED=1 $(GO) build -ldflags "$(LDFLAGS)" -o $(MACOS_DIR)/$(APP_NAME) ./cmd/xiaomi-mic
 	cp assets/AppIcon.icns $(RESOURCES_DIR)/AppIcon.icns
+	rm -rf "$(RESOURCES_DIR)/XiaomiMicAudio.driver"
+	ditto "$(DIST_DIR)/XiaomiMicAudio.driver" "$(RESOURCES_DIR)/XiaomiMicAudio.driver"
 	@printf '%s\n' \
 		'<?xml version="1.0" encoding="UTF-8"?>' \
 		'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \

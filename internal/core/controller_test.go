@@ -222,20 +222,22 @@ func (m *mockBLE) emitVoiceStop(gen uint64, reason atvv.StopReason) {
 }
 
 type mockAudio struct {
-	mu           sync.Mutex
-	devices      []audio.DeviceInfo
-	selected     *audio.DeviceInfo
-	volume       int
-	monitor      bool
-	tonePlaying  bool
-	onLevel      func(audio.LevelSnapshot)
-	begins       []uint64
-	enqueued     int
-	drains       []uint64
-	forceStops   []uint64
-	drainDelay   time.Duration
-	events       []string
-	closed       bool
+	mu              sync.Mutex
+	devices         []audio.DeviceInfo
+	selected        *audio.DeviceInfo
+	volume          int
+	monitor         bool
+	tonePlaying     bool
+	onLevel         func(audio.LevelSnapshot)
+	onDevicesChange func()
+	listCalls       int
+	begins          []uint64
+	enqueued        int
+	drains          []uint64
+	forceStops      []uint64
+	drainDelay      time.Duration
+	events          []string
+	closed          bool
 }
 
 func newMockAudio(devs []audio.DeviceInfo) *mockAudio {
@@ -248,6 +250,7 @@ func newMockAudio(devs []audio.DeviceInfo) *mockAudio {
 func (a *mockAudio) ListDevices() ([]audio.DeviceInfo, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.listCalls++
 	out := make([]audio.DeviceInfo, len(a.devices))
 	copy(out, a.devices)
 	return out, nil
@@ -299,6 +302,21 @@ func (a *mockAudio) OnLevelChange(fn func(audio.LevelSnapshot)) {
 	a.mu.Lock()
 	a.onLevel = fn
 	a.mu.Unlock()
+}
+
+func (a *mockAudio) OnDevicesChange(fn func()) {
+	a.mu.Lock()
+	a.onDevicesChange = fn
+	a.mu.Unlock()
+}
+
+func (a *mockAudio) emitDevicesChange() {
+	a.mu.Lock()
+	fn := a.onDevicesChange
+	a.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func (a *mockAudio) BeginVoiceSession(gen uint64) {
@@ -1372,5 +1390,613 @@ func coreDepsWithMocks(bleMock *mockBLE, audioMock *mockAudio, hidMock *mockHID,
 		Input:       &mockInjector{},
 		Permissions: permsMock,
 		Startup:     &mockStartup{state: startup.StateNotRegistered},
+	}
+}
+
+func TestControllerAudioHotPlugDebounceUnplugAndAutoAdopt(t *testing.T) {
+	// 1. Start with only physical speaker (HasVirtualAudioChannel = false).
+	// Rapid hot-plug notifications coalesce into a single RefreshAudioDevices call,
+	// auto-adopting newly installed BlackHole 2ch and persisting it.
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	audioMock := newMockAudio([]audio.DeviceInfo{
+		{ID: 1, UID: "builtin-spk", Name: "MacBook Pro Speakers", OutputChannels: 2},
+	})
+	ctrl := NewControllerWithDeps(cfgPath, coreDepsWithMocks(newMockBLE(), audioMock, newMockHID(), &mockPerms{}))
+	if err := ctrl.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = ctrl.Close() }()
+
+	if got := ctrl.Snapshot().SelectedAudioUID; got != "builtin-spk" {
+		t.Fatalf("initial SelectedAudioUID = %q, want builtin-spk", got)
+	}
+
+	audioMock.mu.Lock()
+	startListCalls := audioMock.listCalls
+	audioMock.devices = append(audioMock.devices, audio.DeviceInfo{
+		ID:             2,
+		UID:            "BlackHole2ch_UID",
+		Name:           "BlackHole 2ch",
+		OutputChannels: 2,
+		InputChannels:  2,
+		IsVirtual:      true,
+		IsRecommended:  true,
+		ChannelKind:    audio.ChannelBlackHole2ch,
+	})
+	audioMock.mu.Unlock()
+
+	// Fire 5 rapid hot-plug events -> must debounce into 1 ListDevices call.
+	for i := 0; i < 5; i++ {
+		audioMock.emitDevicesChange()
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	waitUntil(t, 2*time.Second, func() bool {
+		return ctrl.Snapshot().SelectedAudioUID == "BlackHole2ch_UID"
+	})
+
+	// Wait slightly past debounce window to ensure no extra refresh fires.
+	time.Sleep(80 * time.Millisecond)
+	audioMock.mu.Lock()
+	listDelta := audioMock.listCalls - startListCalls
+	audioMock.mu.Unlock()
+	if listDelta != 1 {
+		t.Fatalf("expected 1 debounced ListDevices call, got %d", listDelta)
+	}
+
+	loaded, err := config.LoadFrom(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if loaded.SelectedAudioDeviceUID != "BlackHole2ch_UID" {
+		t.Fatalf("persisted SelectedAudioDeviceUID = %q, want BlackHole2ch_UID", loaded.SelectedAudioDeviceUID)
+	}
+
+	// 2. Explicit user selection of non-virtual device is preserved when virtual audio
+	// was ALREADY available and another device appears.
+	audioMock.mu.Lock()
+	audioMock.devices = append(audioMock.devices, audio.DeviceInfo{
+		ID: 3, UID: "usb-dac", Name: "USB DAC", OutputChannels: 2,
+	})
+	audioMock.mu.Unlock()
+	if err := ctrl.SelectAudioDevice("usb-dac"); err != nil {
+		t.Fatalf("SelectAudioDevice(usb-dac): %v", err)
+	}
+
+	audioMock.mu.Lock()
+	audioMock.devices = append(audioMock.devices, audio.DeviceInfo{
+		ID: 4, UID: "hdmi-out", Name: "HDMI", OutputChannels: 2,
+	})
+	audioMock.mu.Unlock()
+	if err := ctrl.RefreshAudioDevices(); err != nil {
+		t.Fatalf("RefreshAudioDevices: %v", err)
+	}
+	if got := ctrl.Snapshot().SelectedAudioUID; got != "usb-dac" {
+		t.Fatalf("explicit selection overridden: got %q, want usb-dac", got)
+	}
+
+	// 3. Unplugging the selected device falls back cleanly via pickAudioDeviceUID.
+	audioMock.mu.Lock()
+	audioMock.devices = []audio.DeviceInfo{
+		{ID: 1, UID: "builtin-spk", Name: "MacBook Pro Speakers", OutputChannels: 2},
+		{
+			ID: 2, UID: "BlackHole2ch_UID", Name: "BlackHole 2ch",
+			OutputChannels: 2, InputChannels: 2,
+			IsVirtual: true, IsRecommended: true, ChannelKind: audio.ChannelBlackHole2ch,
+		},
+	}
+	audioMock.mu.Unlock()
+	if err := ctrl.RefreshAudioDevices(); err != nil {
+		t.Fatalf("RefreshAudioDevices after unplug: %v", err)
+	}
+	if got := ctrl.Snapshot().SelectedAudioUID; got != "BlackHole2ch_UID" {
+		t.Fatalf("fallback after unplug = %q, want BlackHole2ch_UID", got)
+	}
+}
+
+func TestControllerSystemSuspendAndResume(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	bleMock := newMockBLE()
+	audioMock := newMockAudio([]audio.DeviceInfo{
+		{ID: 1, UID: "spk", Name: "Speakers", OutputChannels: 2},
+	})
+	hidMock := newMockHID()
+	injMock := &mockInjector{}
+	permsMock := &mockPerms{snap: permissions.Snapshot{
+		Bluetooth:       permissions.StatusGranted,
+		InputMonitoring: permissions.StatusGranted,
+		Accessibility:   permissions.StatusGranted,
+		Microphone:      permissions.StatusGranted,
+	}}
+
+	zeroDelay := time.Duration(0)
+	deps := coreDepsWithMocks(bleMock, audioMock, hidMock, permsMock)
+	deps.Input = injMock
+	deps.ResumeReconnectDelay = &zeroDelay
+
+	ctrl := NewControllerWithDeps(cfgPath, deps)
+	if err := ctrl.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = ctrl.Close() }()
+
+	// Wait for initial hidMapApply from Start().
+	waitUntil(t, time.Second, func() bool {
+		hidMock.mu.Lock()
+		defer hidMock.mu.Unlock()
+		return len(hidMock.applyCalls) >= 1
+	})
+
+	if err := ctrl.SetVoiceKeyMode(config.VoiceKeyLeftCommand); err != nil {
+		t.Fatalf("SetVoiceKeyMode: %v", err)
+	}
+	ctrl.SetCustomMappingEnabled(true)
+
+	// Start voice session (holds modifier), start test tone, press a button in gesture engine.
+	bleMock.emitVoiceStart(42)
+	if err := ctrl.ToggleTestTone(); err != nil {
+		t.Fatalf("ToggleTestTone: %v", err)
+	}
+	hidMock.emitReport([]uint16{keymap.ButtonOK.HIDUsage()})
+
+	var snapMu sync.Mutex
+	var snapCount int
+	unsub := ctrl.Subscribe(func(Snapshot) {
+		snapMu.Lock()
+		snapCount++
+		snapMu.Unlock()
+	})
+	defer unsub()
+
+	ctrl.HandleSystemSuspend()
+
+	if ctrl.Snapshot().TestTonePlaying || audioMock.IsTestTonePlaying() {
+		t.Fatal("expected test tone stopped on suspend")
+	}
+	injMock.mu.Lock()
+	mods := append([]modStateCall(nil), injMock.modCalls...)
+	injMock.mu.Unlock()
+	if len(mods) < 2 || mods[len(mods)-1].down {
+		t.Fatalf("expected held modifier released on suspend, got %+v", mods)
+	}
+	audioMock.mu.Lock()
+	forces := append([]uint64(nil), audioMock.forceStops...)
+	audioMock.mu.Unlock()
+	if len(forces) != 1 || forces[0] != 42 {
+		t.Fatalf("expected ForceStopVoiceSession(42) on suspend, got %v", forces)
+	}
+	snapMu.Lock()
+	gotSnaps := snapCount
+	snapMu.Unlock()
+	if gotSnaps == 0 {
+		t.Fatal("expected snapshot emitted on suspend state change")
+	}
+
+	// Prepare Resume: update permissions & audio devices, clear call counters.
+	permsMock.mu.Lock()
+	permsMock.snap.Microphone = permissions.StatusDenied
+	permsMock.mu.Unlock()
+
+	hidMock.mu.Lock()
+	prevApplies := len(hidMock.applyCalls)
+	hidMock.mu.Unlock()
+
+	audioMock.mu.Lock()
+	prevListCalls := audioMock.listCalls
+	audioMock.mu.Unlock()
+
+	bleMock.mu.Lock()
+	prevReconn := bleMock.reconnCalls
+	bleMock.mu.Unlock()
+
+	ctrl.HandleSystemResume()
+
+	waitUntil(t, time.Second, func() bool {
+		hidMock.mu.Lock()
+		applies := len(hidMock.applyCalls)
+		hidMock.mu.Unlock()
+		bleMock.mu.Lock()
+		reconn := bleMock.reconnCalls
+		bleMock.mu.Unlock()
+		audioMock.mu.Lock()
+		lists := audioMock.listCalls
+		audioMock.mu.Unlock()
+		return ctrl.Snapshot().Permissions.Microphone == permissions.StatusDenied &&
+			applies > prevApplies &&
+			reconn > prevReconn &&
+			lists > prevListCalls
+	})
+
+	// If AutoReconnect is disabled, HandleSystemResume must NOT call ReconnectNow.
+	ctrl.SetAutoReconnect(false)
+	bleMock.mu.Lock()
+	reconnBefore := bleMock.reconnCalls
+	bleMock.mu.Unlock()
+	ctrl.HandleSystemResume()
+	time.Sleep(50 * time.Millisecond)
+	bleMock.mu.Lock()
+	reconnAfter := bleMock.reconnCalls
+	bleMock.mu.Unlock()
+	if reconnAfter != reconnBefore {
+		t.Fatalf("expected no ReconnectNow when AutoReconnect=false, got %d -> %d", reconnBefore, reconnAfter)
+	}
+}
+
+func TestControllerButtonActivityCancelUpdateNoticesAndOpenURL(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	bleMock := newMockBLE()
+	audioMock := newMockAudio(nil)
+	hidMock := newMockHID()
+	permsMock := &mockPerms{snap: permissions.Snapshot{
+		Bluetooth:       permissions.StatusGranted,
+		InputMonitoring: permissions.StatusGranted,
+		Accessibility:   permissions.StatusGranted,
+		Microphone:      permissions.StatusGranted,
+	}}
+
+	installStarted := make(chan struct{})
+	var opened []string
+	deps := coreDepsWithMocks(bleMock, audioMock, hidMock, permsMock)
+	deps.OpenURL = func(rawURL string) error {
+		opened = append(opened, rawURL)
+		return nil
+	}
+	ctrl := NewControllerWithDeps(cfgPath, deps)
+	if err := ctrl.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = ctrl.Close() }()
+
+	// 1. Live Remote Button Activity: raw press/release + gesture trigger.
+	ctrl.SetCustomMappingEnabled(true)
+	var actMu sync.Mutex
+	var activities []ButtonActivity
+	unsubAct := ctrl.SubscribeButtonActivity(func(a ButtonActivity) {
+		actMu.Lock()
+		activities = append(activities, a)
+		actMu.Unlock()
+	})
+
+	hidMock.emitReport([]uint16{keymap.ButtonOK.HIDUsage()})
+	hidMock.emitReport(nil)
+
+	actMu.Lock()
+	gotActs := append([]ButtonActivity(nil), activities...)
+	actMu.Unlock()
+	// Expect: raw press (Trigger=="", Pressed==true), triggered single (Trigger==TriggerSingle), raw release (Trigger=="", Pressed==false).
+	if len(gotActs) < 3 {
+		t.Fatalf("expected >= 3 ButtonActivity events, got %+v", gotActs)
+	}
+	var sawPress, sawGesture, sawRelease bool
+	for _, a := range gotActs {
+		if a.Button != keymap.ButtonOK {
+			t.Fatalf("unexpected button %q", a.Button)
+		}
+		if a.Trigger == "" && a.Pressed {
+			sawPress = true
+		}
+		if a.Trigger == config.TriggerSingle {
+			sawGesture = true
+		}
+		if a.Trigger == "" && !a.Pressed {
+			sawRelease = true
+		}
+	}
+	if !sawPress || !sawGesture || !sawRelease {
+		t.Fatalf("missing expected button activity phases: press=%v gesture=%v release=%v (%+v)",
+			sawPress, sawGesture, sawRelease, gotActs)
+	}
+	unsubAct()
+	actMu.Lock()
+	countAfterUnsub := len(activities)
+	actMu.Unlock()
+	hidMock.emitReport([]uint16{keymap.ButtonOK.HIDUsage()})
+	hidMock.emitReport(nil)
+	actMu.Lock()
+	if len(activities) != countAfterUnsub {
+		t.Fatalf("received ButtonActivity after unsubscribe")
+	}
+	actMu.Unlock()
+
+	// 2. Typed Notices with Auto-Dismiss & superseding timer.
+	ctrl.SetNoticeWithKind(NoticeSuccess, "first", 40*time.Millisecond)
+	if snap := ctrl.Snapshot(); snap.Notice != "first" || snap.NoticeKind != NoticeSuccess {
+		t.Fatalf("unexpected notice snapshot: %q (%q)", snap.Notice, snap.NoticeKind)
+	}
+	// Supersede before 40ms with a persistent NoticeWarning -> first timer must not clear second!
+	ctrl.SetNoticeWithKind(NoticeWarning, "second", 0)
+	time.Sleep(70 * time.Millisecond)
+	if snap := ctrl.Snapshot(); snap.Notice != "second" || snap.NoticeKind != NoticeWarning {
+		t.Fatalf("superseded notice was cleared unexpectedly: %q (%q)", snap.Notice, snap.NoticeKind)
+	}
+	// Auto-dismiss cleans up after duration.
+	ctrl.SetNoticeWithKind(NoticeInfo, "transient", 30*time.Millisecond)
+	waitUntil(t, time.Second, func() bool {
+		return ctrl.Snapshot().Notice == ""
+	})
+	if got := ctrl.Snapshot().NoticeKind; got != "" {
+		t.Fatalf("expected empty NoticeKind after auto-dismiss, got %q", got)
+	}
+
+	// 3. Safe External URL Opening.
+	if err := ctrl.OpenURL("https://github.com/crossly/xiaomi-mic"); err != nil {
+		t.Fatalf("OpenURL(https) failed: %v", err)
+	}
+	if len(opened) != 1 || opened[0] != "https://github.com/crossly/xiaomi-mic" {
+		t.Fatalf("unexpected opened URLs: %v", opened)
+	}
+	for _, bad := range []string{"http://example.com", "file:///etc/passwd", "javascript:alert(1)", "https://", ""} {
+		if err := ctrl.OpenURL(bad); err == nil {
+			t.Fatalf("expected OpenURL(%q) to fail", bad)
+		}
+		if snap := ctrl.Snapshot(); snap.NoticeKind != NoticeError || snap.Notice == "" {
+			t.Fatalf("expected error notice after rejected OpenURL(%q), got %q (%q)", bad, snap.Notice, snap.NoticeKind)
+		}
+	}
+	ctrl.ClearNotice()
+
+	// 4. CancelUpdate cancels download context and resets back to StatusAvailable without StatusError.
+	cancelUpd := &cancellableMockUpdater{
+		curVer: "0.1.1",
+		canSelf: true,
+		checkRel: &updater.ReleaseInfo{
+			Version:   "0.2.0",
+			TagName:   "v0.2.0",
+			HTMLURL:   "https://example.test/releases/v0.2.0",
+			AssetName: "XiaomiMic-0.2.0-darwin-arm64.zip",
+			AssetURL:  "https://example.test/v0.2.0.zip",
+			AssetSize: 1000,
+		},
+		installStarted: installStarted,
+	}
+	ctrl2 := NewControllerWithDeps(filepath.Join(t.TempDir(), "config2.json"), Deps{
+		BLE:         newMockBLE(),
+		Audio:       newMockAudio(nil),
+		HID:         newMockHID(),
+		Input:       &mockInjector{},
+		Permissions: permsMock,
+		Startup:     &mockStartup{state: startup.StateNotRegistered},
+		Updater:     cancelUpd,
+	})
+	if err := ctrl2.Start(); err != nil {
+		t.Fatalf("ctrl2.Start: %v", err)
+	}
+	defer func() { _ = ctrl2.Close() }()
+
+	ctrl2.CheckForUpdates(false)
+	waitUntil(t, time.Second, func() bool {
+		return ctrl2.Snapshot().Update.Status == updater.StatusAvailable
+	})
+	if err := ctrl2.InstallUpdate(); err != nil {
+		t.Fatalf("ctrl2.InstallUpdate: %v", err)
+	}
+	select {
+	case <-installStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Install to start")
+	}
+
+	ctrl2.CancelUpdate()
+	snap2 := ctrl2.Snapshot()
+	if snap2.Update.Status != updater.StatusAvailable || snap2.Update.Progress != 0 || snap2.Update.DownloadedBytes != 0 || snap2.Update.Error != "" {
+		t.Fatalf("unexpected Update state right after CancelUpdate: %+v", snap2.Update)
+	}
+
+	// Wait for Install goroutine to finish handling context.Canceled and verify it stays StatusAvailable with no error Notice.
+	waitUntil(t, time.Second, func() bool {
+		cancelUpd.mu.Lock()
+		defer cancelUpd.mu.Unlock()
+		return cancelUpd.finished
+	})
+	time.Sleep(20 * time.Millisecond)
+	snap2 = ctrl2.Snapshot()
+	if snap2.Update.Status != updater.StatusAvailable || snap2.Update.Error != "" || snap2.Notice != "" {
+		t.Fatalf("expected StatusAvailable with no error/notice after CancelUpdate, got update=%+v notice=%q", snap2.Update, snap2.Notice)
+	}
+}
+
+type cancellableMockUpdater struct {
+	mu             sync.Mutex
+	curVer         string
+	canSelf        bool
+	checkRel       *updater.ReleaseInfo
+	installStarted chan struct{}
+	finished       bool
+}
+
+func (u *cancellableMockUpdater) CurrentVersion() string { return u.curVer }
+func (u *cancellableMockUpdater) CanSelfUpdate() bool    { return u.canSelf }
+func (u *cancellableMockUpdater) Check(ctx context.Context) (*updater.ReleaseInfo, bool, error) {
+	return u.checkRel, true, nil
+}
+func (u *cancellableMockUpdater) Install(ctx context.Context, rel updater.ReleaseInfo, onProgress func(downloaded, total int64)) error {
+	if onProgress != nil {
+		onProgress(250, 1000)
+	}
+	close(u.installStarted)
+	<-ctx.Done()
+	u.mu.Lock()
+	u.finished = true
+	u.mu.Unlock()
+	return ctx.Err()
+}
+
+type mockDriverInstaller struct {
+	mu           sync.Mutex
+	info         audio.BundledDriverInfo
+	installErr   error
+	uninstallErr error
+	installCalls int
+	uninstCalls  int
+	onInstall    func()
+	onUninstall  func()
+}
+
+func (m *mockDriverInstaller) Detect() audio.BundledDriverInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.info
+}
+
+func (m *mockDriverInstaller) Install(_ context.Context, _, _ string) error {
+	m.mu.Lock()
+	m.installCalls++
+	err := m.installErr
+	cb := m.onInstall
+	if err == nil {
+		m.info.InstalledOnDisk = true
+	}
+	m.mu.Unlock()
+	if err == nil && cb != nil {
+		cb()
+	}
+	return err
+}
+
+func (m *mockDriverInstaller) Uninstall(_ context.Context, _ string) error {
+	m.mu.Lock()
+	m.uninstCalls++
+	err := m.uninstallErr
+	cb := m.onUninstall
+	if err == nil {
+		m.info.InstalledOnDisk = false
+	}
+	m.mu.Unlock()
+	if err == nil && cb != nil {
+		cb()
+	}
+	return err
+}
+
+func TestVirtualAudioDriverAutoInstallAndAutoSelect(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	speakers := audio.DeviceInfo{ID: 1, UID: "BuiltInSpeaker", Name: "MacBook Pro Speakers", OutputChannels: 2}
+	xiaomiMic := audio.DeviceInfo{
+		ID: 42, UID: audio.XiaomiMicDriverUID, Name: audio.XiaomiMicDriverName,
+		OutputChannels: 2, InputChannels: 2, TransportType: audio.TransportTypeUSB,
+		IsVirtual: true, IsRecommended: true, ChannelKind: audio.ChannelXiaomiMic2ch,
+	}
+
+	audioMock := newMockAudio([]audio.DeviceInfo{speakers})
+	drvMock := &mockDriverInstaller{
+		info: audio.BundledDriverInfo{
+			BundledPath:      "/fake/XiaomiMicAudio.driver",
+			InstalledPath:    "/Library/Audio/Plug-Ins/HAL/XiaomiMicAudio.driver",
+			BundledAvailable: true,
+		},
+		onInstall: func() {
+			audioMock.mu.Lock()
+			audioMock.devices = []audio.DeviceInfo{xiaomiMic, speakers}
+			audioMock.mu.Unlock()
+		},
+		onUninstall: func() {
+			audioMock.mu.Lock()
+			audioMock.devices = []audio.DeviceInfo{speakers}
+			audioMock.mu.Unlock()
+		},
+	}
+
+	zero := time.Duration(0)
+	poll := 10 * time.Millisecond
+	ctrl := NewControllerWithDeps(cfgPath, Deps{
+		BLE:                    newMockBLE(),
+		Audio:                  audioMock,
+		HID:                    newMockHID(),
+		Input:                  &mockInjector{},
+		Permissions:            &mockPerms{snap: permissions.Snapshot{Bluetooth: permissions.StatusGranted}},
+		Startup:                &mockStartup{state: startup.StateNotRegistered},
+		DriverInstaller:        drvMock,
+		DriverAutoInstallDelay: &zero,
+		DriverPollInterval:     &poll,
+	})
+	if err := ctrl.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = ctrl.Close() }()
+
+	// Auto-install should fire on startup because no virtual audio device was present,
+	// install XiaomiMicAudio.driver, wait for CoreAudio reload, and auto-select XiaomiMic2ch_UID.
+	waitUntil(t, 2*time.Second, func() bool {
+		snap := ctrl.Snapshot()
+		return snap.DriverPhase == audio.DriverPhaseInstalled &&
+			snap.SelectedAudioUID == audio.XiaomiMicDriverUID &&
+			snap.BundledDriver.ActiveInAudio &&
+			snap.NoticeKind == NoticeSuccess
+	})
+
+	// Uninstall should remove driver, fall back to speakers, and mark auto-install dismissed.
+	if err := ctrl.UninstallVirtualAudioDriver(); err != nil {
+		t.Fatalf("UninstallVirtualAudioDriver failed: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		snap := ctrl.Snapshot()
+		return snap.DriverPhase == audio.DriverPhaseIdle &&
+			!snap.BundledDriver.ActiveInAudio &&
+			snap.SelectedAudioUID == "BuiltInSpeaker" &&
+			snap.Config.VirtualDriverAutoInstallDismissed
+	})
+}
+
+func TestVirtualAudioDriverAutoInstallCancelDoesNotNag(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	speakers := audio.DeviceInfo{ID: 1, UID: "BuiltInSpeaker", Name: "MacBook Pro Speakers", OutputChannels: 2}
+	audioMock := newMockAudio([]audio.DeviceInfo{speakers})
+	drvMock := &mockDriverInstaller{
+		info: audio.BundledDriverInfo{
+			BundledPath:      "/fake/XiaomiMicAudio.driver",
+			BundledAvailable: true,
+		},
+		installErr: audio.ErrDriverInstallCanceled,
+	}
+
+	zero := time.Duration(0)
+	ctrl := NewControllerWithDeps(cfgPath, Deps{
+		BLE:                    newMockBLE(),
+		Audio:                  audioMock,
+		HID:                    newMockHID(),
+		Input:                  &mockInjector{},
+		Permissions:            &mockPerms{snap: permissions.Snapshot{Bluetooth: permissions.StatusGranted}},
+		Startup:                &mockStartup{state: startup.StateNotRegistered},
+		DriverInstaller:        drvMock,
+		DriverAutoInstallDelay: &zero,
+	})
+	if err := ctrl.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		snap := ctrl.Snapshot()
+		return snap.Config.VirtualDriverAutoInstallDismissed && snap.DriverPhase == audio.DriverPhaseIdle
+	})
+	if snap := ctrl.Snapshot(); snap.NoticeKind == NoticeError {
+		t.Fatalf("user cancel should not show NoticeError, got %q", snap.Notice)
+	}
+	_ = ctrl.Close()
+
+	// Next launch with persisted VirtualDriverAutoInstallDismissed=true must NOT auto-prompt again.
+	drvMock.mu.Lock()
+	callsAfterFirst := drvMock.installCalls
+	drvMock.mu.Unlock()
+
+	ctrl2 := NewControllerWithDeps(cfgPath, Deps{
+		BLE:                    newMockBLE(),
+		Audio:                  audioMock,
+		HID:                    newMockHID(),
+		Input:                  &mockInjector{},
+		Permissions:            &mockPerms{snap: permissions.Snapshot{Bluetooth: permissions.StatusGranted}},
+		Startup:                &mockStartup{state: startup.StateNotRegistered},
+		DriverInstaller:        drvMock,
+		DriverAutoInstallDelay: &zero,
+	})
+	if err := ctrl2.Start(); err != nil {
+		t.Fatalf("Start2 failed: %v", err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	drvMock.mu.Lock()
+	callsAfterSecond := drvMock.installCalls
+	drvMock.mu.Unlock()
+	_ = ctrl2.Close()
+
+	if callsAfterSecond != callsAfterFirst {
+		t.Fatalf("expected second launch not to nag after cancel: calls %d -> %d", callsAfterFirst, callsAfterSecond)
 	}
 }

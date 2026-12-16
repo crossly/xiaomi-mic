@@ -2,6 +2,7 @@ package hid
 
 import (
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -155,5 +156,65 @@ func TestMonitorLifecycle(t *testing.T) {
 
 	if st := m.Status(); st.Mode != CaptureInactive || st.Connected {
 		t.Fatalf("expected inactive status after Stop, got %+v", st)
+	}
+}
+
+func TestMonitorConcurrentApplyRestoreCloseSafety(t *testing.T) {
+	for iter := 0; iter < 10; iter++ {
+		m := NewMonitor()
+
+		var wg sync.WaitGroup
+		startGate := make(chan struct{})
+
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-startGate
+				for i := 0; i < 15; i++ {
+					if (id+i)%2 == 0 {
+						_ = m.ApplyVoiceKeyMapping(config.VoiceKeyFn, false, true)
+					} else {
+						_ = m.RestoreVoiceKeyMapping()
+					}
+					_ = m.Status()
+				}
+			}(g)
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			time.Sleep(time.Millisecond)
+			if err := m.Close(); err != nil {
+				t.Errorf("Close() failed: %v", err)
+			}
+		}()
+
+		close(startGate)
+		wg.Wait()
+
+		// Post-Close calls must be safe, return error for Start/Apply, and never recreate keymapState.
+		if err := m.Start(); err == nil {
+			t.Fatal("expected Start() after Close() to return an error")
+		}
+		if err := m.ApplyVoiceKeyMapping(config.VoiceKeyFn, false, false); err == nil {
+			t.Fatal("expected ApplyVoiceKeyMapping() after Close() to return an error")
+		}
+		if err := m.RestoreVoiceKeyMapping(); err != nil {
+			t.Fatalf("expected RestoreVoiceKeyMapping() after Close() to return nil, got %v", err)
+		}
+		if err := m.Close(); err != nil {
+			t.Fatalf("idempotent Close() failed: %v", err)
+		}
+
+		m.keymapMu.RLock()
+		closed := m.closed
+		km := m.keymapState
+		m.keymapMu.RUnlock()
+		if !closed || km != nil {
+			t.Fatalf("expected closed=true and keymapState=nil, got closed=%v km=%v", closed, km)
+		}
 	}
 }

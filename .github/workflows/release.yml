@@ -103,17 +103,17 @@ jobs:
               xattr -cr /Applications/XiaomiMic.app
               ```
 
-              ### 虚拟音频驱动获取 / Virtual Audio Driver Setup
+              ### 内置虚拟声卡驱动 / Built-in Virtual Audio Driver
 
-              本应用及发布包不包含也不分发 `BlackHole` 或 `MiRemoteV2ch.driver` 虚拟声卡驱动；如需将遥控器语音路由为系统麦克风输入，请先自行安装以下任一 CoreAudio 虚拟回环驱动，再在 XiaomiMic 中选择对应输出设备：
+              本发布包已直接内置开源 2 声道 CoreAudio 虚拟麦克风驱动 **`XiaomiMic 2ch`**（`XiaomiMicAudio.driver`，支持豆包、系统听写、Typeless 等应用识别为 USB 麦克风）：
 
-              - **BlackHole 2ch（推荐）**：终端运行 `brew install blackhole-2ch`，或前往 [BlackHole 官网下载](https://existential.audio/blackhole/)（[GitHub 源码](https://github.com/ExistentialAudio/BlackHole)）
-              - **MiRemoteV 2ch（适配豆包等仅识别 USB 麦克风的输入法）**：前往上游项目 [HD838A/remote-mic-app Releases](https://github.com/HD838A/remote-mic-app/releases) 下载安装包获取
+              - **首次零门槛自动安装**：若本机尚未安装任何虚拟声卡，启动 XiaomiMic 后将自动弹出 macOS 系统管理员 / Touch ID 授权框，确认后自动安装驱动、重载音频服务并自动切换启用。
+              - **随时一键管理**：亦可在「设置 → 内置虚拟声卡」中随时一键安装、切换或卸载；同时继续兼容本机已安装的 `BlackHole 2ch` / `MiRemoteV 2ch`。
 
-              This release does not bundle or redistribute `BlackHole` or `MiRemoteV2ch.driver`. To route remote voice audio into a virtual microphone input, install either CoreAudio loopback driver separately and select it in XiaomiMic:
+              This release bundles the open-source 2-channel CoreAudio virtual microphone driver **`XiaomiMic 2ch`** (`XiaomiMicAudio.driver`, USB-transport compatible for Doubao, macOS Dictation, Typeless, and other voice apps):
 
-              - **BlackHole 2ch (Recommended)**: run `brew install blackhole-2ch`, or download from [existential.audio/blackhole](https://existential.audio/blackhole/) ([GitHub](https://github.com/ExistentialAudio/BlackHole))
-              - **MiRemoteV 2ch (USB-transport variant for apps like Doubao)**: download from [HD838A/remote-mic-app Releases](https://github.com/HD838A/remote-mic-app/releases)
+              - **Zero-CLI Auto Setup**: If no virtual microphone is detected on launch, XiaomiMic automatically prompts for macOS administrator / Touch ID authorization, installs `XiaomiMicAudio.driver`, reloads `coreaudiod`, and activates `XiaomiMic 2ch`.
+              - **1-Click Management**: Install, switch to, or uninstall `XiaomiMic 2ch` anytime in Settings; existing `BlackHole 2ch` and `MiRemoteV 2ch` setups remain fully supported.
 
               ### 开源协议 / License
 

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-RAW_VERSION="${1:-0.1.2}"
+RAW_VERSION="${1:-0.2.0}"
 VER="${RAW_VERSION#v}"
 OUT_DIR_INPUT="${2:-dist/release}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
@@ -55,6 +55,8 @@ assemble_bundle() {
   cp "${bin_path}" "${macos_dir}/${APP_NAME}"
   chmod 755 "${macos_dir}/${APP_NAME}"
   cp "${ROOT_DIR}/assets/AppIcon.icns" "${resources_dir}/AppIcon.icns"
+  rm -rf "${resources_dir}/XiaomiMicAudio.driver"
+  ditto "${DRIVER_BUNDLE}" "${resources_dir}/XiaomiMicAudio.driver"
 
   cat > "${plist_path}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -108,7 +110,11 @@ EOF
 BIN_ARM64="${STAGE_DIR}/bin/xiaomi-mic-arm64"
 BIN_AMD64="${STAGE_DIR}/bin/xiaomi-mic-amd64"
 BIN_UNIVERSAL="${STAGE_DIR}/bin/xiaomi-mic-universal"
+DRIVER_BUNDLE="${STAGE_DIR}/XiaomiMicAudio.driver"
 mkdir -p "${STAGE_DIR}/bin"
+
+echo "==> Building universal CoreAudio HAL virtual microphone driver..."
+"${ROOT_DIR}/scripts/build-virtual-driver.sh" "${DRIVER_BUNDLE}" "${VER}"
 
 build_binary arm64 arm64 "${BIN_ARM64}"
 build_binary amd64 x86_64 "${BIN_AMD64}"

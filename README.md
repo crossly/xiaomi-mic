@@ -72,36 +72,19 @@ make install-driver
 
 ---
 
-## 虚拟音频驱动安装 / Virtual Audio Driver Setup
+## 虚拟音频驱动 / Built-in Virtual Audio Driver
 
-为了让 macOS 上的语音输入法或听写软件（如系统听写、豆包、Typeless、Whisper 等）把小米遥控器当作“麦克风”使用，系统需要安装一个 CoreAudio 虚拟回环声卡驱动（二选一即可）：
+`XiaomiMic.app` 现已直接内置开源 2 声道 CoreAudio 虚拟麦克风驱动 **`XiaomiMic 2ch`**（`XiaomiMicAudio.driver`，基于 BlackHole v0.7.1 `GPL-3.0` 源码重新构建，默认上报 USB 麦克风传输类型，原生兼容豆包、系统听写、Typeless、Whisper 等应用）：
 
-1. **BlackHole 2ch（推荐，开源免费）**：
-   - Homebrew 一键安装（推荐）：
-     ```sh
-     brew install blackhole-2ch
-     ```
-   - 或运行本仓库脚本：`make install-driver`（[scripts/install-virtual-audio.sh](scripts/install-virtual-audio.sh)）
-   - 官方安装包下载：https://existential.audio/blackhole/
-   - GitHub 源码仓库：https://github.com/ExistentialAudio/BlackHole
-2. **MiRemoteV 2ch（如需兼容豆包等仅识别 USB 麦克风的输入法）**：
-   - 该驱动由上游项目基于 BlackHole v0.7.1 定制，可从原项目 Releases 下载安装包获取：https://github.com/HD838A/remote-mic-app/releases
-   - 上游项目仓库：https://github.com/HD838A/remote-mic-app
-
-> 安装完成后，在 XiaomiMic 控制面板点击「刷新设备」并选择 `BlackHole 2ch` 或 `MiRemoteV 2ch`，再在你的语音输入软件中将麦克风输入设为同一设备即可。
+- **自动安装与启用**：首次启动若本机未检测到任何虚拟声卡，应用将自动弹出 macOS 系统管理员 / Touch ID 授权提示，授权后自动将内置驱动安装至 `/Library/Audio/Plug-Ins/HAL/XiaomiMicAudio.driver`、安全重载系统音频服务，并自动切换选用 `XiaomiMic 2ch`。
+- **随时一键管理**：也可随时在主面板或「设置 → 内置虚拟声卡」中一键安装、切换或卸载驱动；同时继续兼容本机已安装的 `BlackHole 2ch`（`brew install blackhole-2ch`）或 `MiRemoteV 2ch`。
 
 ---
 
-To let macOS dictation or voice apps use your Xiaomi remote as a microphone, install one CoreAudio virtual loopback driver (choose either):
+`XiaomiMic.app` bundles an open-source 2-channel CoreAudio virtual microphone driver **`XiaomiMic 2ch`** (`XiaomiMicAudio.driver`, compiled from GPL-3.0 source derived from BlackHole v0.7.1, reporting USB transport type for full compatibility with Doubao, macOS Dictation, Typeless, Whisper, and other voice apps):
 
-1. **BlackHole 2ch (Recommended, open-source)**:
-   - Install via Homebrew: `brew install blackhole-2ch` (or run `make install-driver`)
-   - Official installer download: https://existential.audio/blackhole/
-   - GitHub repository: https://github.com/ExistentialAudio/BlackHole
-2. **MiRemoteV 2ch (USB-transport variant for apps like Doubao that filter virtual mics)**:
-   - Available from upstream `HD838A/remote-mic-app` Releases: https://github.com/HD838A/remote-mic-app/releases
-
-> After installing, click **Refresh** in XiaomiMic, select `BlackHole 2ch` or `MiRemoteV 2ch`, and pick the same device as the microphone input in your dictation app.
+- **Zero-CLI Auto Setup**: On first launch when no virtual microphone is detected, XiaomiMic automatically prompts for macOS administrator / Touch ID authorization, installs `XiaomiMicAudio.driver` into `/Library/Audio/Plug-Ins/HAL/`, safely reloads `coreaudiod`, and automatically selects `XiaomiMic 2ch`.
+- **1-Click Management**: Install, switch to, or uninstall `XiaomiMic 2ch` anytime from Overview or Settings; existing `BlackHole 2ch` and `MiRemoteV 2ch` installations remain fully supported.
 
 ---
 
@@ -109,12 +92,12 @@ To let macOS dictation or voice apps use your Xiaomi remote as a microphone, ins
 
 - 本项目遵循 **[GNU General Public License v3.0 only (`GPL-3.0-only`)](LICENSE)** 开源协议发布。
 - 本项目基于 [HD838A/remote-mic-app](https://github.com/HD838A/remote-mic-app)（`GPL-3.0-only`）的核心协议与功能设计，使用 Go 与 [egoist/mygo](https://github.com/egoist/mygo)（`MIT`）精简重写为原生 macOS 菜单栏应用，并移除了非核心模块。完整上游致谢、修改说明及第三方依赖声明请查阅 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-- **虚拟声卡说明**：本仓库不包含也不分发 `BlackHole` 或 `MiRemoteV2ch.driver` 的源码与二进制，仅在运行时桥接用户本机已安装的 CoreAudio 虚拟回环设备。获取方式请见上方 [虚拟音频驱动安装](#虚拟音频驱动安装--virtual-audio-driver-setup)（[BlackHole 官方下载](https://existential.audio/blackhole/) / [BlackHole GitHub](https://github.com/ExistentialAudio/BlackHole) / [MiRemoteV 2ch 上游 Releases](https://github.com/HD838A/remote-mic-app/releases)）。
+- **内置虚拟声卡说明**：本仓库在 [driver/XiaomiMicAudio/XiaomiMicAudio.c](driver/XiaomiMicAudio/XiaomiMicAudio.c) 中包含基于 [ExistentialAudio/BlackHole](https://github.com/ExistentialAudio/BlackHole) `v0.7.1`（`GPL-3.0`）源码重新构建与重命名的开源虚拟声卡驱动 `XiaomiMicAudio.driver`（不使用任何 BlackHole 品牌商标，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
 - **非官方与商标声明**：本项目为独立的社区开源项目，与小米公司（Xiaomi Inc.）、Apple Inc. 及原项目 `SayAll` 均无官方隶属或赞助关系。文中提及的商标与产品名称归其各自所有者所有。
 
 ---
 
 - This project is licensed under the **[GNU General Public License v3.0 only (`GPL-3.0-only`)](LICENSE)**.
 - XiaomiMic is a streamlined Go / [egoist/mygo](https://github.com/egoist/mygo) (`MIT`) rewrite referencing the Xiaomi remote protocol and core design of [HD838A/remote-mic-app](https://github.com/HD838A/remote-mic-app) (`GPL-3.0-only`). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full upstream attributions, summary of modifications, and third-party license notices.
-- **Virtual Audio Driver Notice**: This repository does not bundle or redistribute `BlackHole` or `MiRemoteV2ch.driver`; it only routes audio at runtime to user-installed macOS CoreAudio loopback devices. Download separately from [BlackHole](https://existential.audio/blackhole/) ([GitHub](https://github.com/ExistentialAudio/BlackHole), or `brew install blackhole-2ch`) or [HD838A/remote-mic-app Releases](https://github.com/HD838A/remote-mic-app/releases) (`MiRemoteV 2ch`).
+- **Built-in Virtual Audio Driver Notice**: This repository includes [driver/XiaomiMicAudio/XiaomiMicAudio.c](driver/XiaomiMicAudio/XiaomiMicAudio.c) (`XiaomiMicAudio.driver`), an open-source `GPL-3.0` CoreAudio HAL virtual microphone driver derived from [ExistentialAudio/BlackHole](https://github.com/ExistentialAudio/BlackHole) `v0.7.1` and cleanly rebranded without BlackHole trademarks (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 - **Unofficial Disclaimer**: XiaomiMic is an independent, unofficial community open-source project and is not affiliated with or endorsed by Xiaomi Inc., Apple Inc., or SayAll.

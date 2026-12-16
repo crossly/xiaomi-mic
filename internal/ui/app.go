@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -16,6 +17,7 @@ import (
 	"xiaomi-mic/internal/config"
 	"xiaomi-mic/internal/core"
 	"xiaomi-mic/internal/i18n"
+	"xiaomi-mic/internal/keymap"
 	"xiaomi-mic/internal/permissions"
 	"xiaomi-mic/internal/updater"
 )
@@ -38,12 +40,21 @@ type AppUI struct {
 
 	unsubState  func()
 	unsubLevel  func()
+	unsubBtn    func()
 	unsubActive func()
+
+	pickApp func(title string) (string, error)
 
 	trayCh          chan core.Snapshot
 	trayStop        chan struct{}
 	closed          atomic.Bool
 	lastLevelActive atomic.Bool
+
+	activityTimer *time.Timer
+	activitySeq   uint64
+	clipTimer     *time.Timer
+	clipSeq       uint64
+	lastClipCount uint64
 
 	// Reactive UI signals (mutated only on UI main thread / ui.Context.Post).
 	snap            *ui.Signal[core.Snapshot]
@@ -51,10 +62,14 @@ type AppUI struct {
 	activeTab       *ui.Signal[int]
 	selectedTrigger *ui.Signal[int]
 
-	levelNorm   *ui.Signal[float64]
-	levelRMS    *ui.Signal[float64]
-	levelActive *ui.Signal[bool]
-	levelClips  *ui.Signal[uint64]
+	activeButton  *ui.Signal[keymap.RemoteButton]
+	activeTrigger *ui.Signal[config.ButtonTrigger]
+
+	levelNorm    *ui.Signal[float64]
+	levelRMS     *ui.Signal[float64]
+	levelActive  *ui.Signal[bool]
+	levelClips   *ui.Signal[uint64]
+	clippingWarn *ui.Signal[bool]
 
 	volumeVal       *ui.Signal[float64]
 	localMonitorVal *ui.Signal[bool]
@@ -69,9 +84,10 @@ type AppUI struct {
 	autoReconnVal  *ui.Signal[bool]
 	langSegVal     *ui.Signal[int]
 
-	confirmResetKeys    *ui.Signal[bool]
-	confirmForgetRemote *ui.Signal[bool]
-	confirmResetAll     *ui.Signal[bool]
+	confirmResetKeys       *ui.Signal[bool]
+	confirmForgetRemote    *ui.Signal[bool]
+	confirmResetAll        *ui.Signal[bool]
+	confirmUninstallDriver *ui.Signal[bool]
 
 	lastTrayKind int
 	lastTrayTip  string
@@ -81,19 +97,25 @@ type AppUI struct {
 func NewAppUI(ctrl *core.Controller) *AppUI {
 	initial := ctrl.Snapshot()
 	a := &AppUI{
-		ctrl:     ctrl,
-		trayCh:   make(chan core.Snapshot, 1),
-		trayStop: make(chan struct{}),
+		ctrl:          ctrl,
+		pickApp:       defaultPickApp,
+		trayCh:        make(chan core.Snapshot, 1),
+		trayStop:      make(chan struct{}),
+		lastClipCount: initial.AudioLevel.ClippingCount,
 
 		snap:            ui.NewSignalFunc(initial, nil),
 		lang:            ui.NewSignal(initial.ResolvedLang),
 		activeTab:       ui.NewSignal(TabOverview),
 		selectedTrigger: ui.NewSignal(0),
 
-		levelNorm:   ui.NewSignal(initial.AudioLevel.Normalized),
-		levelRMS:    ui.NewSignal(initial.AudioLevel.RMSdBFS),
-		levelActive: ui.NewSignal(initial.AudioLevel.Active),
-		levelClips:  ui.NewSignal(initial.AudioLevel.ClippingCount),
+		activeButton:  ui.NewSignal(keymap.RemoteButton("")),
+		activeTrigger: ui.NewSignal(config.ButtonTrigger("")),
+
+		levelNorm:    ui.NewSignal(initial.AudioLevel.Normalized),
+		levelRMS:     ui.NewSignal(initial.AudioLevel.RMSdBFS),
+		levelActive:  ui.NewSignal(initial.AudioLevel.Active),
+		levelClips:   ui.NewSignal(initial.AudioLevel.ClippingCount),
+		clippingWarn: ui.NewSignal(false),
 
 		volumeVal:       ui.NewSignal(float64(initial.Config.OutputVolumePercent)),
 		localMonitorVal: ui.NewSignal(initial.Config.LocalMonitorEnabled),
@@ -108,13 +130,15 @@ func NewAppUI(ctrl *core.Controller) *AppUI {
 		autoReconnVal:  ui.NewSignal(initial.Config.AutoReconnect),
 		langSegVal:     ui.NewSignal(langToIndex(initial.Config.Language)),
 
-		confirmResetKeys:    ui.NewSignal(false),
-		confirmForgetRemote: ui.NewSignal(false),
-		confirmResetAll:     ui.NewSignal(false),
+		confirmResetKeys:       ui.NewSignal(false),
+		confirmForgetRemote:    ui.NewSignal(false),
+		confirmResetAll:        ui.NewSignal(false),
+		confirmUninstallDriver: ui.NewSignal(false),
 	}
 
 	a.unsubState = ctrl.Subscribe(a.onControllerSnapshot)
 	a.unsubLevel = ctrl.SubscribeLevel(a.onControllerLevel)
+	a.unsubBtn = ctrl.SubscribeButtonActivity(a.onButtonActivity)
 	return a
 }
 
@@ -175,10 +199,23 @@ func (a *AppUI) Destroy() {
 	if a.unsubLevel != nil {
 		a.unsubLevel()
 	}
+	if a.unsubBtn != nil {
+		a.unsubBtn()
+	}
 
 	a.mu.Lock()
 	unsubActive := a.unsubActive
 	a.unsubActive = nil
+	if a.activityTimer != nil {
+		a.activityTimer.Stop()
+		a.activityTimer = nil
+	}
+	a.activitySeq++
+	if a.clipTimer != nil {
+		a.clipTimer.Stop()
+		a.clipTimer = nil
+	}
+	a.clipSeq++
 	a.mu.Unlock()
 	if unsubActive != nil {
 		unsubActive()
@@ -422,6 +459,17 @@ func (a *AppUI) buildContextMenu(snap core.Snapshot, panelOpen bool) *mygo.Menu 
 			Label:   i18n.T(lang, "tray.output_device"),
 			Submenu: audioItems,
 		},
+	)
+	if !snap.HasVirtualAudioChannel && snap.BundledDriver.BundledAvailable &&
+		snap.DriverPhase != audio.DriverPhaseInstalling && snap.DriverPhase != audio.DriverPhaseUninstalling {
+		items = append(items, &mygo.MenuItem{
+			Label: i18n.T(lang, "tray.install_driver"),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				go func() { _ = a.ctrl.InstallVirtualAudioDriver() }()
+			},
+		})
+	}
+	items = append(items,
 		mygo.Separator(),
 		&mygo.MenuItem{
 			Label:   i18n.T(lang, "tray.language"),
@@ -480,20 +528,9 @@ func (a *AppUI) onControllerSnapshot(snap core.Snapshot) {
 		}
 	}
 
-	a.mu.Lock()
-	panel := a.panel
-	ctx := a.panelCtx
-	a.mu.Unlock()
-
-	if panel != nil {
-		panel.Update(func() {
-			a.applySnapshot(snap)
-		})
-	} else if ctx != nil {
-		ctx.Post(func() {
-			a.applySnapshot(snap)
-		})
-	}
+	a.postUI(func() {
+		a.applySnapshot(snap)
+	})
 }
 
 func (a *AppUI) onControllerLevel(lvl audio.LevelSnapshot) {
@@ -507,6 +544,66 @@ func (a *AppUI) onControllerLevel(lvl audio.LevelSnapshot) {
 	if lvl.Active {
 		a.lastLevelActive.Store(true)
 	}
+	a.postUI(func() {
+		a.applyLevel(lvl)
+	})
+}
+
+func (a *AppUI) onButtonActivity(act core.ButtonActivity) {
+	if a.closed.Load() || act.Button == "" {
+		return
+	}
+	posted := a.postUI(func() {
+		if act.Trigger != "" {
+			a.activeButton.Set(act.Button)
+			a.activeTrigger.Set(act.Trigger)
+		} else if act.Pressed || a.activeButton.Peek() != act.Button {
+			a.activeButton.Set(act.Button)
+			a.activeTrigger.Set("")
+		}
+	})
+	if !posted {
+		return
+	}
+
+	a.mu.Lock()
+	if a.closed.Load() {
+		a.mu.Unlock()
+		return
+	}
+	if a.activityTimer != nil {
+		a.activityTimer.Stop()
+	}
+	a.activitySeq++
+	seq := a.activitySeq
+	a.activityTimer = time.AfterFunc(1200*time.Millisecond, func() {
+		a.mu.Lock()
+		stale := a.closed.Load() || a.activitySeq != seq
+		if !stale {
+			a.activityTimer = nil
+		}
+		a.mu.Unlock()
+		if stale {
+			return
+		}
+		a.postUI(func() {
+			a.mu.Lock()
+			stillCurrent := !a.closed.Load() && a.activitySeq == seq
+			a.mu.Unlock()
+			if !stillCurrent {
+				return
+			}
+			a.activeButton.Set("")
+			a.activeTrigger.Set("")
+		})
+	})
+	a.mu.Unlock()
+}
+
+func (a *AppUI) postUI(fn func()) bool {
+	if a.closed.Load() {
+		return false
+	}
 	a.mu.Lock()
 	panel := a.panel
 	ctx := a.panelCtx
@@ -514,13 +611,21 @@ func (a *AppUI) onControllerLevel(lvl audio.LevelSnapshot) {
 
 	if panel != nil {
 		panel.Update(func() {
-			a.applyLevel(lvl)
+			if !a.closed.Load() {
+				fn()
+			}
 		})
-	} else if ctx != nil {
-		ctx.Post(func() {
-			a.applyLevel(lvl)
-		})
+		return true
 	}
+	if ctx != nil {
+		ctx.Post(func() {
+			if !a.closed.Load() {
+				fn()
+			}
+		})
+		return true
+	}
+	return false
 }
 
 func (a *AppUI) applySnapshot(snap core.Snapshot) {
@@ -545,6 +650,77 @@ func (a *AppUI) applyLevel(lvl audio.LevelSnapshot) {
 	a.levelRMS.Set(lvl.RMSdBFS)
 	a.levelActive.Set(lvl.Active)
 	a.levelClips.Set(lvl.ClippingCount)
+
+	if lvl.Active && lvl.ClippingCount > a.lastClipCount {
+		a.lastClipCount = lvl.ClippingCount
+		a.triggerClippingWarn()
+	} else if lvl.ClippingCount != a.lastClipCount {
+		a.lastClipCount = lvl.ClippingCount
+	}
+}
+
+func (a *AppUI) triggerClippingWarn() {
+	a.clippingWarn.Set(true)
+	a.mu.Lock()
+	if a.closed.Load() {
+		a.mu.Unlock()
+		return
+	}
+	if a.clipTimer != nil {
+		a.clipTimer.Stop()
+	}
+	a.clipSeq++
+	seq := a.clipSeq
+	a.clipTimer = time.AfterFunc(3*time.Second, func() {
+		a.mu.Lock()
+		stale := a.closed.Load() || a.clipSeq != seq
+		if !stale {
+			a.clipTimer = nil
+		}
+		a.mu.Unlock()
+		if stale {
+			return
+		}
+		a.postUI(func() {
+			a.mu.Lock()
+			stillCurrent := !a.closed.Load() && a.clipSeq == seq
+			a.mu.Unlock()
+			if !stillCurrent {
+				return
+			}
+			a.clippingWarn.Set(false)
+		})
+	})
+	a.mu.Unlock()
+}
+
+func (a *AppUI) clearClippingWarn() {
+	a.mu.Lock()
+	if a.clipTimer != nil {
+		a.clipTimer.Stop()
+		a.clipTimer = nil
+	}
+	a.clipSeq++
+	a.mu.Unlock()
+	a.clippingWarn.Set(false)
+}
+
+func defaultPickApp(title string) (string, error) {
+	if !mygo.App.IsReady() {
+		return "", nil
+	}
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Title:       title,
+		DefaultPath: "/Applications",
+		Filters: []mygo.FileFilter{
+			{Name: "Applications", Extensions: []string{"app"}},
+		},
+		TreatPackagesAsDirectories: false,
+	})
+	if err != nil || len(paths) == 0 {
+		return "", err
+	}
+	return paths[0], nil
 }
 
 func (a *AppUI) trayUpdateLoop() {

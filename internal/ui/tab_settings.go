@@ -7,6 +7,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"xiaomi-mic/internal/atvv"
+	"xiaomi-mic/internal/audio"
 	"xiaomi-mic/internal/i18n"
 	"xiaomi-mic/internal/startup"
 	"xiaomi-mic/internal/updater"
@@ -172,6 +173,46 @@ func (a *AppUI) renderSettingsTab(vibrant ui.Reader[bool]) {
 		})
 
 		ui.Show(func() bool {
+			return a.snap.Get().Update.Status == updater.StatusDownloading
+		}, func() {
+			ui.Column().Style(s.Gap(6)).Children(func() {
+				ui.ProgressBar(func() float64 {
+					return a.snap.Get().Update.Progress
+				}).Style(s.Width(s.Fill))
+
+				ui.Row().Style(rowBetweenStyle).Children(func() {
+					ui.Text(func() string {
+						u := a.snap.Get().Update
+						if u.TotalBytes > 0 {
+							const mb = 1024.0 * 1024.0
+							return i18n.Tf(
+								a.lang.Get(),
+								"settings.download_progress_mb",
+								float64(u.DownloadedBytes)/mb,
+								float64(u.TotalBytes)/mb,
+							)
+						}
+						return ""
+					}).Style(tabularMutedStyle, s.Grow(1))
+
+					ui.Button(func() string {
+						return i18n.T(a.lang.Get(), "common.cancel")
+					}).Label("Cancel Update").Style(compactButtonStyle).OnClick(func() {
+						a.ctrl.CancelUpdate()
+					})
+				})
+			})
+		})
+
+		ui.Show(func() bool {
+			return a.snap.Get().Update.Status == updater.StatusInstalling
+		}, func() {
+			ui.ProgressBar(func() float64 {
+				return 1.0
+			}).Style(s.Width(s.Fill))
+		})
+
+		ui.Show(func() bool {
 			u := a.snap.Get().Update
 			return u.Status == updater.StatusAvailable && u.Latest != nil
 		}, func() {
@@ -181,9 +222,9 @@ func (a *AppUI) renderSettingsTab(vibrant ui.Reader[bool]) {
 						u := a.snap.Get().Update
 						return u.CanSelfUpdate && u.Latest != nil && u.Latest.AssetURL != ""
 					}, func() {
-						ui.Button(func() string {
+						ui.PrimaryButton(func() string {
 							return i18n.T(a.lang.Get(), "settings.update_now")
-						}).Style(compactButtonStyle, s.TextColor(s.Palette.Accent)).OnClick(func() {
+						}).Style(compactButtonStyle).OnClick(func() {
 							go func() { _ = a.ctrl.InstallUpdate() }()
 						})
 					})
@@ -192,9 +233,9 @@ func (a *AppUI) renderSettingsTab(vibrant ui.Reader[bool]) {
 						u := a.snap.Get().Update
 						return !u.CanSelfUpdate || u.Latest == nil || u.Latest.AssetURL == ""
 					}, func() {
-						ui.Button(func() string {
+						ui.PrimaryButton(func() string {
 							return i18n.T(a.lang.Get(), "settings.download_release")
-						}).Style(compactButtonStyle, s.TextColor(s.Palette.Accent)).OnClick(func() {
+						}).Style(compactButtonStyle).OnClick(func() {
 							go func() { _ = a.ctrl.OpenReleasePage() }()
 						})
 					})
@@ -213,7 +254,85 @@ func (a *AppUI) renderSettingsTab(vibrant ui.Reader[bool]) {
 		})
 	})
 
-	// 4. Saved Remote Card (shown only when a remote is saved)
+	// 4. Built-in Virtual Microphone Driver Card
+	cardColumn(vibrant, func() {
+		ui.Row().Style(rowBetweenStyle).Children(func() {
+			ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+				ui.Text(func() string {
+					return i18n.T(a.lang.Get(), "audio.driver.section")
+				}).Style(sectionTitleStyle)
+
+				ui.Text(func() string {
+					lang := a.lang.Get()
+					snap := a.snap.Get()
+					switch snap.DriverPhase {
+					case audio.DriverPhaseInstalling:
+						return i18n.T(lang, "audio.driver.installing")
+					case audio.DriverPhaseUninstalling:
+						return i18n.T(lang, "audio.driver.uninstalling")
+					}
+					if snap.BundledDriver.ActiveInAudio {
+						if snap.SelectedAudioUID == audio.XiaomiMicDriverUID {
+							return i18n.T(lang, "audio.driver.status_active")
+						}
+						return i18n.T(lang, "audio.driver.status_installed")
+					}
+					if snap.BundledDriver.InstalledOnDisk {
+						return i18n.T(lang, "audio.driver.status_installed")
+					}
+					if !snap.BundledDriver.BundledAvailable {
+						return i18n.T(lang, "audio.driver.status_unavailable")
+					}
+					return i18n.T(lang, "audio.driver.status_not_installed")
+				}).Style(mutedTextStyle)
+			})
+		})
+
+		ui.Show(func() bool {
+			p := a.snap.Get().DriverPhase
+			return p != audio.DriverPhaseInstalling && p != audio.DriverPhaseUninstalling
+		}, func() {
+			ui.Row().Style(rowCenterStyle).Children(func() {
+				// Install button when not installed on disk and bundled driver is present
+				ui.Show(func() bool {
+					drv := a.snap.Get().BundledDriver
+					return !drv.InstalledOnDisk && !drv.ActiveInAudio && drv.BundledAvailable
+				}, func() {
+					ui.PrimaryButton(func() string {
+						return i18n.T(a.lang.Get(), "audio.driver.install_cta")
+					}).Label("Install Built-in Virtual Mic Settings").Style(compactButtonStyle).OnClick(func() {
+						go func() { _ = a.ctrl.InstallVirtualAudioDriver() }()
+					})
+				})
+
+				// Switch to XiaomiMic 2ch when active in audio but not currently selected
+				ui.Show(func() bool {
+					snap := a.snap.Get()
+					return snap.BundledDriver.ActiveInAudio && snap.SelectedAudioUID != audio.XiaomiMicDriverUID
+				}, func() {
+					ui.PrimaryButton(func() string {
+						return i18n.T(a.lang.Get(), "audio.driver.use_now")
+					}).Style(compactButtonStyle).OnClick(func() {
+						go func() { _ = a.ctrl.SelectAudioDevice(audio.XiaomiMicDriverUID) }()
+					})
+				})
+
+				// Uninstall button when installed on disk
+				ui.Show(func() bool {
+					drv := a.snap.Get().BundledDriver
+					return drv.InstalledOnDisk || drv.ActiveInAudio
+				}, func() {
+					ui.Button(func() string {
+						return i18n.T(a.lang.Get(), "audio.driver.uninstall_cta")
+					}).Label("Uninstall Built-in Virtual Mic").Style(dangerButtonStyle).OnClick(func() {
+						a.confirmUninstallDriver.Set(true)
+					})
+				})
+			})
+		})
+	})
+
+	// 5. Saved Remote Card (shown only when a remote is saved)
 	ui.Show(func() bool {
 		return a.snap.Get().Config.SavedRemote != nil
 	}, func() {
